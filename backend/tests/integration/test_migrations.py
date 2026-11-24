@@ -15,7 +15,12 @@ from sqlalchemy import text
 from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.exc import IntegrityError
 
+from sqlalchemy.orm import Session
+
+from app.core.exceptions import ConflictError
+from app.domain.imports import fingerprint
 from app.infrastructure.models import Base
+from app.services import conversation_service
 
 pytestmark = pytest.mark.postgres
 
@@ -103,6 +108,57 @@ EXPECTED_MESSAGES = {
     ],
     "id_sequence": ("public.messages_id_seq", "integer"),
 }
+# 0003 adds this index to messages and changes nothing else there.
+MESSAGES_TIME_INDEX = (
+    "ix_messages_conversation_id_sent_at",
+    "CREATE INDEX ix_messages_conversation_id_sent_at ON public.messages USING btree (conversation_id, sent_at)",
+)
+
+EXPECTED_IMPORT_BATCHES = {
+    "columns": [
+        ("id", "integer", None, "NO", "nextval('import_batches_id_seq'::regclass)"),
+        ("user_id", "integer", None, "NO", None),
+        ("conversation_id", "integer", None, "YES", None),
+        ("file_hash", "character varying", 64, "YES", None),
+        ("original_filename", "character varying", 255, "YES", None),
+        ("status", "character varying", 20, "NO", None),
+        ("reason", "character varying", 40, "YES", None),
+        ("parsed_count", "integer", None, "YES", None),
+        ("added_count", "integer", None, "YES", None),
+        ("skipped_count", "integer", None, "YES", None),
+        ("changed_count", "integer", None, "YES", None),
+        ("first_position", "integer", None, "YES", None),
+        ("created_at", "timestamp with time zone", None, "NO", "now()"),
+    ],
+    "constraints": [
+        (
+            "ck_import_batches_status",
+            "CHECK (((status)::text = ANY ((ARRAY['created'::character varying, 'appended'::character varying, "
+            "'unchanged'::character varying, 'needs_confirmation'::character varying, "
+            "'rejected'::character varying, 'failed'::character varying])::text[])))",
+        ),
+        (
+            "import_batches_conversation_id_fkey",
+            "FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE",
+        ),
+        ("import_batches_pkey", "PRIMARY KEY (id)"),
+        ("import_batches_user_id_fkey", "FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE"),
+    ],
+    "indexes": [
+        ("import_batches_pkey", "CREATE UNIQUE INDEX import_batches_pkey ON public.import_batches USING btree (id)"),
+        (
+            "ix_import_batches_conversation_id",
+            "CREATE INDEX ix_import_batches_conversation_id ON public.import_batches USING btree (conversation_id)",
+        ),
+        (
+            "ix_import_batches_user_id_file_hash",
+            "CREATE INDEX ix_import_batches_user_id_file_hash "
+            "ON public.import_batches USING btree (user_id, file_hash)",
+        ),
+    ],
+    "id_sequence": ("public.import_batches_id_seq", "integer"),
+}
+ALL_TABLES = {"alembic_version", "users", "conversations", "messages", "import_batches"}
 
 
 @pytest.fixture
@@ -163,13 +219,15 @@ def add_user(connection: Connection, email: str = "a@example.com") -> int:
     ), {"email": email}).scalar()
 
 
-def add_conversation(connection: Connection, user_id: int, content_hash: str = "h" * 64) -> int:
+def add_conversation(
+    connection: Connection, user_id: int, content_hash: str = "h" * 64, *, message_count: int = 1, filename="chat.txt"
+) -> int:
     return connection.execute(text(
         "INSERT INTO conversations (user_id, title, original_filename, content_hash, message_count, "
         "first_message_at, last_message_at, date_order, date_order_ambiguous) VALUES (:user_id, "
-        "'Chat', 'chat.txt', :hash, 1, '2026-10-10 09:00', '2026-10-10 09:00', 'day_first', false) "
+        "'Chat', :filename, :hash, :count, '2026-10-10 09:00', '2026-10-10 09:00', 'day_first', false) "
         "RETURNING id"
-    ), {"user_id": user_id, "hash": content_hash}).scalar()
+    ), {"user_id": user_id, "hash": content_hash, "count": message_count, "filename": filename}).scalar()
 
 
 def add_message(connection: Connection, conversation_id: int, position: int, sent_at="2026-10-10 09:00"):
@@ -226,9 +284,9 @@ def test_baseline_downgrade_refuses_and_rolls_back(engine):
             command.downgrade(alembic_config(connection), "base")
 
     with engine.connect() as connection:
-        assert table_names(connection) == {"alembic_version", "users", "conversations", "messages"}
+        assert table_names(connection) == ALL_TABLES
         assert connection.execute(text("SELECT count(*) FROM users")).scalar() == 1
-        assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar() == "0002"
+        assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar() == "0003"
 
 
 # ---------- full chain ----------
@@ -237,12 +295,12 @@ def test_upgrade_from_empty_database_matches_the_models(engine):
     upgrade(engine)
 
     with engine.begin() as connection:
-        assert table_names(connection) == {"alembic_version", "users", "conversations", "messages"}
+        assert table_names(connection) == ALL_TABLES
         command.check(alembic_config(connection))  # raises if migrations and models differ
 
 
 def test_conversation_tables_match_the_design(engine):
-    upgrade(engine)
+    upgrade(engine, "0002")
 
     with engine.connect() as connection:
         assert snapshot(connection, "conversations") == EXPECTED_CONVERSATIONS
@@ -262,7 +320,7 @@ def test_downgrade_to_baseline_removes_only_the_new_tables(engine):
         assert connection.execute(text("SELECT count(*) FROM users")).scalar() == 1
     upgrade(engine)  # and the upgrade can be repeated
     with engine.connect() as connection:
-        assert table_names(connection) == {"alembic_version", "users", "conversations", "messages"}
+        assert table_names(connection) == ALL_TABLES
 
 
 # ---------- constraints on the new tables ----------
@@ -323,3 +381,101 @@ def test_message_times_are_stored_exactly_as_written(engine, session_time_zone):
 
     assert stored == exported
     assert stored.tzinfo is None
+
+
+# ---------- 0003: import history ----------
+
+def test_import_history_adds_only_what_the_design_says(engine):
+    upgrade(engine)
+
+    with engine.connect() as connection:
+        assert snapshot(connection, "import_batches") == EXPECTED_IMPORT_BATCHES
+        assert snapshot(connection, "conversations") == EXPECTED_CONVERSATIONS
+        indexes = sorted([*EXPECTED_MESSAGES["indexes"], MESSAGES_TIME_INDEX])
+        assert snapshot(connection, "messages") == dict(EXPECTED_MESSAGES, indexes=indexes)
+
+
+def test_each_existing_conversation_gets_one_created_import(engine):
+    upgrade(engine, "0002")
+    with engine.begin() as connection:
+        alice, bob = add_user(connection, "a@example.com"), add_user(connection, "b@example.com")
+        first = add_conversation(connection, alice, "a" * 64, filename="one.txt")
+        second = add_conversation(connection, alice, "b" * 64, message_count=2, filename="two.txt")
+        add_message(connection, first, 0)
+        add_message(connection, second, 0)
+        add_message(connection, second, 1)
+        bobs = add_conversation(connection, bob, "a" * 64)
+        before = {t: connection.execute(text(f"SELECT * FROM {t} ORDER BY id")).all() for t in ("users", "conversations", "messages")}
+
+    upgrade(engine)
+
+    with engine.connect() as connection:
+        rows = connection.execute(text(
+            "SELECT b.user_id, b.conversation_id, b.file_hash, b.original_filename, b.status, b.reason, "
+            "b.parsed_count, b.added_count, b.skipped_count, b.changed_count, b.first_position, "
+            "b.created_at = c.imported_at FROM import_batches b JOIN conversations c ON c.id = b.conversation_id "
+            "ORDER BY b.id"
+        )).all()
+        assert [tuple(row) for row in rows] == [
+            (alice, first, "a" * 64, "one.txt", "created", None, 1, 1, None, None, 0, True),
+            (alice, second, "b" * 64, "two.txt", "created", None, 2, 2, None, None, 0, True),
+            (bob, bobs, "a" * 64, "chat.txt", "created", None, 1, 1, None, None, 0, True),
+        ]
+        after = {t: connection.execute(text(f"SELECT * FROM {t} ORDER BY id")).all() for t in ("users", "conversations", "messages")}
+        assert after == before  # nothing that existed changed
+
+
+def test_a_file_imported_before_the_history_existed_still_counts_as_imported(engine):
+    chat = "10/10/2026, 09:00 - Alex: hi\n10/10/2026, 09:01 - Sam: hey\n"
+    upgrade(engine, "0002")
+    with engine.begin() as connection:
+        user = add_user(connection)
+        add_conversation(connection, user, fingerprint(chat))
+    upgrade(engine)
+
+    with Session(engine) as db, pytest.raises(ConflictError, match="already been imported"):
+        conversation_service.import_whatsapp_export(db, user_id=user, filename="chat.txt", data=chat.encode())
+
+
+def test_downgrading_0003_removes_only_the_history_and_the_index(engine):
+    upgrade(engine)
+    with engine.begin() as connection:
+        conversation = add_conversation(connection, add_user(connection))
+        add_message(connection, conversation, 0)
+
+    with engine.begin() as connection:
+        command.downgrade(alembic_config(connection), "0002")
+
+    with engine.connect() as connection:
+        assert table_names(connection) == {"alembic_version", "users", "conversations", "messages"}
+        assert snapshot(connection, "messages") == EXPECTED_MESSAGES
+        assert connection.execute(text("SELECT count(*) FROM messages")).scalar() == 1
+    upgrade(engine)  # and up again, which backfills the conversation
+    with engine.connect() as connection:
+        assert connection.execute(text("SELECT status FROM import_batches")).scalars().all() == ["created"]
+
+
+def test_deleting_a_conversation_or_user_cascades_to_the_import_history(engine):
+    upgrade(engine)
+    with engine.begin() as connection:
+        user = add_user(connection)
+        conversation = add_conversation(connection, user)
+        connection.execute(text(
+            "INSERT INTO import_batches (user_id, conversation_id, status) "
+            "VALUES (:user, :conversation, 'appended'), (:user, NULL, 'rejected')"
+        ), {"user": user, "conversation": conversation})
+
+        connection.execute(text("DELETE FROM conversations WHERE id = :id"), {"id": conversation})
+        assert connection.execute(text("SELECT status FROM import_batches")).scalars().all() == ["rejected"]
+
+        connection.execute(text("DELETE FROM users WHERE id = :id"), {"id": user})
+        assert connection.execute(text("SELECT count(*) FROM import_batches")).scalar() == 0
+
+
+def test_the_database_rejects_an_unknown_import_status(engine):
+    upgrade(engine)
+
+    with pytest.raises(IntegrityError, match="ck_import_batches_status"):
+        with engine.begin() as connection:
+            connection.execute(text("INSERT INTO import_batches (user_id, status) VALUES (:user, 'imported')"),
+                               {"user": add_user(connection)})

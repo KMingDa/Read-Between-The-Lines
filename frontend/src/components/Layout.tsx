@@ -34,6 +34,7 @@ export function Layout() {
           Conversations
         </NavLink>
         <NavLink to="/conversations/import">Import</NavLink>
+        <NavLink to="/imports">Import history</NavLink>
         <NavLink to="/analyze">Analyze</NavLink>
       </nav>
 

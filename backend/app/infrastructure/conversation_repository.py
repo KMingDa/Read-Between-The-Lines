@@ -5,11 +5,24 @@ missing one (None, [] or False). Nothing here commits: the caller owns the trans
 back after an error.
 """
 
-from sqlalchemy import delete, func, insert, select
+from collections import defaultdict
+from collections.abc import Sequence
+from datetime import datetime
+
+from sqlalchemy import delete, func, insert, select, update
 from sqlalchemy.orm import Session
 
-from app.domain.entities import ParsedChat
-from app.infrastructure.models import Conversation, ConversationMessage
+from app.domain.entities import Message, ParsedChat
+from app.infrastructure.models import Conversation, ConversationMessage, User
+
+
+def lock_user(db: Session, user_id: int) -> None:
+    """Serialise this user's imports and conversation deletions until the transaction ends.
+
+    SELECT ... FOR UPDATE on the user's row: another import or deletion by the same user waits here,
+    then reads everything this one committed. SQLite (tests only) has no row locks and skips it.
+    """
+    db.execute(select(User.id).where(User.id == user_id).with_for_update())
 
 
 def add_conversation(
@@ -60,6 +73,50 @@ def add_conversation(
     return conversation
 
 
+def append_messages(db: Session, conversation: Conversation, messages: Sequence[Message]) -> bool:
+    """Add messages after the conversation's last one, and update its count and time range.
+
+    `conversation` must have been read in this transaction after lock_user. Its message_count guards
+    the UPDATE: False, with nothing written, when the stored count differs by now or the conversation
+    is gone. New positions continue from the old count; first/last_message_at stay the earliest and
+    latest times of all messages. UNIQUE (conversation_id, position) remains the final safeguard.
+    """
+    if not messages:
+        raise ValueError("Nothing to append.")
+    count = conversation.message_count
+    times = [message.timestamp for message in messages]
+    updated = db.execute(
+        update(Conversation)
+        .where(
+            Conversation.id == conversation.id,
+            Conversation.user_id == conversation.user_id,
+            Conversation.message_count == count,
+        )
+        .values(
+            message_count=count + len(messages),
+            first_message_at=min(conversation.first_message_at, *times),
+            last_message_at=max(conversation.last_message_at, *times),
+        )
+        .execution_options(synchronize_session=False)  # the caller refreshes the conversation
+    )
+    if updated.rowcount != 1:
+        return False
+    db.execute(
+        insert(ConversationMessage),
+        [
+            {
+                "conversation_id": conversation.id,
+                "position": count + offset,
+                "sent_at": message.timestamp,
+                "sender": message.sender,
+                "content": message.content,
+            }
+            for offset, message in enumerate(messages)
+        ],
+    )
+    return True
+
+
 def get_conversation_by_hash(db: Session, user_id: int, content_hash: str) -> Conversation | None:
     return db.scalars(
         select(Conversation).where(
@@ -86,16 +143,14 @@ def list_conversations(db: Session, user_id: int) -> list[Conversation]:
     ))
 
 
-def _owned_messages(user_id: int, conversation_id: int):
-    """Messages of one conversation, joined to it so only its owner can reach them."""
-    return (
+def _owned_messages(user_id: int, conversation_id: int | None = None):
+    """Messages of one conversation (or of all the user's), joined so only their owner can reach them."""
+    query = (
         select(ConversationMessage)
         .join(Conversation, Conversation.id == ConversationMessage.conversation_id)
-        .where(
-            ConversationMessage.conversation_id == conversation_id,
-            Conversation.user_id == user_id,
-        )
+        .where(Conversation.user_id == user_id)
     )
+    return query if conversation_id is None else query.where(ConversationMessage.conversation_id == conversation_id)
 
 
 def get_messages(
@@ -131,3 +186,41 @@ def delete_conversation(db: Session, user_id: int, conversation_id: int) -> bool
         )
     )
     return result.rowcount == 1
+
+
+class UserConversations:
+    """One user's stored conversations, read the way app.domain.continuity.Store describes."""
+
+    def __init__(self, db: Session, user_id: int) -> None:
+        self.db = db
+        self.user_id = user_id
+
+    def conversations(self) -> list[Conversation]:
+        return list_conversations(self.db, self.user_id)
+
+    def tails(self, length: int) -> dict[int, list[ConversationMessage]]:
+        """Each conversation's last `length` messages. Positions are exactly 0 .. message_count - 1."""
+        rows = self.db.scalars(
+            _owned_messages(self.user_id)
+            .where(ConversationMessage.position >= Conversation.message_count - length)
+            .order_by(ConversationMessage.conversation_id, ConversationMessage.position)
+        )
+        tails: dict[int, list[ConversationMessage]] = defaultdict(list)
+        for message in rows:
+            tails[message.conversation_id].append(message)
+        return dict(tails)
+
+    def messages_between(
+        self, start: datetime, end: datetime, conversation_id: int | None = None
+    ) -> list[ConversationMessage]:
+        return list(self.db.scalars(
+            _owned_messages(self.user_id, conversation_id)
+            .where(ConversationMessage.sent_at >= start, ConversationMessage.sent_at < end)
+            .order_by(ConversationMessage.conversation_id, ConversationMessage.position)
+        ))
+
+    def run(self, conversation_id: int, first_position: int, length: int) -> list[ConversationMessage]:
+        return get_messages(self.db, self.user_id, conversation_id, offset=first_position, limit=length)
+
+    def participants(self, conversation_id: int) -> list[str]:
+        return [sender for sender, _ in get_participants(self.db, self.user_id, conversation_id)]

@@ -2,8 +2,18 @@ import assert from 'node:assert/strict'
 import { afterEach, beforeEach, test } from 'node:test'
 import { CONNECTION_FAILED_MESSAGE, setToken, setUnauthorizedHandler } from './api/client.ts'
 import { SESSION_CHANGED_MESSAGE, UNEXPECTED_ERROR_MESSAGE } from './api/errors.ts'
-import type { ImportResult } from './api/types.ts'
-import { chatFileProblem, dateOrderForUpload, fileAfter, UNREADABLE_FILE_MESSAGE, uploadChat } from './chatImport.ts'
+import type { ImportRecord, ImportResult } from './api/types.ts'
+import {
+  appendRecords,
+  chatFileProblem,
+  confirmationFor,
+  dateOrderForUpload,
+  fileAfter,
+  GONE_MESSAGE,
+  STALE_MESSAGE,
+  UNREADABLE_FILE_MESSAGE,
+  uploadChat,
+} from './chatImport.ts'
 import type { ImportOutcome } from './chatImport.ts'
 import { fakeApi, json, resetFakeApi } from './testing/fakeApi.ts'
 
@@ -11,6 +21,12 @@ const ALREADY_IMPORTED = // the backend's message for a 409 (conversation_servic
   'This chat has already been imported. To import it again (for example with a different date order), delete the existing conversation first.'
 
 const IMPORT_RESULT: ImportResult = {
+  status: 'created',
+  reason: null,
+  file_hash: 'a'.repeat(64),
+  counts: { parsed: 1, already_imported: null, changed_in_history: null, safe: null, skipped: null },
+  identical_examples: [],
+  choices: [],
   conversation: {
     id: 7,
     title: 'Alex',
@@ -109,6 +125,69 @@ test('a successful import returns the nested result; the upload has the same nam
   assert.equal(await sent.text(), CHAT_TEXT)
 })
 
+const ALEX = { id: 7, title: 'Alex' }
+const QUESTION: ImportResult = {
+  ...IMPORT_RESULT,
+  status: 'needs_confirmation',
+  reason: 'identical_looking',
+  file_hash: 'b'.repeat(64),
+  counts: { parsed: 32, already_imported: 30, changed_in_history: 0, safe: 1, skipped: 1 },
+  identical_examples: [{ sent_at: '2026-10-10T00:29:00', sender: 'Sam', content: 'ok' }],
+  choices: [
+    { action: 'append', conversation: ALEX, date_order: 'day_first', new_count: 1, skipped_count: 1 },
+    { action: 'append_including_identical', conversation: ALEX, date_order: 'day_first', new_count: 2, skipped_count: 0 },
+    { action: 'create_new', conversation: null, date_order: null, new_count: null, skipped_count: null },
+  ],
+}
+
+test('appended and unchanged answers are imported outcomes too', async () => {
+  for (const status of ['appended', 'unchanged'] as const) {
+    const result = { ...IMPORT_RESULT, status }
+    fakeApi.respond = () => json(200, result)
+    assert.deepEqual(await uploadChat(chatFile(), 'auto', live()), { kind: 'imported', result })
+  }
+})
+
+test('a needs_confirmation answer is a question carrying the server result, with its choices', async () => {
+  fakeApi.respond = () => json(200, QUESTION)
+
+  assert.deepEqual(await uploadChat(chatFile(), 'auto', live()), { kind: 'question', result: QUESTION })
+})
+
+test('a confirmation is built only from the server answer and the chosen choice', () => {
+  const [append, including, createNew] = QUESTION.choices
+
+  assert.deepEqual(confirmationFor(QUESTION, append), {
+    action: 'append', fileHash: 'b'.repeat(64), reason: 'identical_looking', conversationId: 7, newCount: 1,
+  })
+  assert.deepEqual(confirmationFor(QUESTION, including), {
+    action: 'append_including_identical', fileHash: 'b'.repeat(64), reason: 'identical_looking', conversationId: 7, newCount: 2,
+  })
+  assert.deepEqual(confirmationFor(QUESTION, createNew), {
+    action: 'create_new', fileHash: 'b'.repeat(64), reason: 'identical_looking',
+  })
+})
+
+test('confirming re-sends the same file with the same date order and the confirmation fields', async () => {
+  fakeApi.respond = () => json(200, { ...QUESTION, status: 'appended' })
+
+  await uploadChat(chatFile(), 'month_first', live(), confirmationFor(QUESTION, QUESTION.choices[0]))
+
+  const form = sentForm()
+  assert.deepEqual([...form.keys()], ['file', 'date_order', 'action', 'expected_file_hash', 'expected_reason', 'conversation_id', 'expected_new_count'])
+  assert.equal(form.get('date_order'), 'month_first')
+  assert.equal(await (form.get('file') as File).text(), CHAT_TEXT)
+})
+
+test('a confirmation the server no longer accepts (409) or whose conversation is gone (404) is stale', async () => {
+  const confirmation = confirmationFor(QUESTION, QUESTION.choices[0])
+  for (const [status, message] of [[409, STALE_MESSAGE], [404, GONE_MESSAGE]] as const) {
+    fakeApi.respond = () => json(status, { detail: 'the server text' })
+    assert.deepEqual(await uploadChat(chatFile(), 'auto', live(), confirmation), { kind: 'stale', message }, String(status))
+  }
+  assert.notEqual(STALE_MESSAGE, ALREADY_IMPORTED)
+})
+
 test('a 409 is a duplicate, with the server explanation (which names no conversation)', async () => {
   fakeApi.respond = () => json(409, { detail: ALREADY_IMPORTED })
 
@@ -180,12 +259,35 @@ test('after an upload the chosen file is kept for another try, dropped after suc
     [{ kind: 'imported', result: IMPORT_RESULT }, null], // the form starts over
     [{ kind: 'unreadable', message: UNREADABLE_FILE_MESSAGE }, null], // it must be chosen again
     [{ kind: 'duplicate', message: ALREADY_IMPORTED }, file],
+    [{ kind: 'question', result: QUESTION }, file], // a confirmation sends it again
+    [{ kind: 'stale', message: STALE_MESSAGE }, file], // and so does checking again
     [{ kind: 'rejected', message: 'The file is empty.' }, file],
     [{ kind: 'failed', message: CONNECTION_FAILED_MESSAGE }, file],
   ]
   for (const [outcome, kept] of outcomes) {
     assert.equal(fileAfter(outcome, file), kept, outcome.kind)
   }
+})
+
+// ---------- history pages ----------
+
+function record(id: number): ImportRecord {
+  return {
+    id, created_at: '2026-11-24T07:00:00Z', original_filename: 'chat.txt', conversation: null, status: 'created',
+    reason: null, parsed_count: 1, added_count: 1, skipped_count: null, changed_count: null,
+  }
+}
+
+test('an older history page adds only the attempts not shown yet, in order', () => {
+  // A new import between two pages shifts the offsets, so the next page can repeat an attempt.
+  assert.deepEqual(appendRecords([record(9), record(8)], [record(8), record(7)]).map((r) => r.id), [9, 8, 7])
+})
+
+test('a history page that adds nothing gives back the same array, so nothing re-renders', () => {
+  const shown = [record(9)]
+
+  assert.equal(appendRecords(shown, [record(9)]), shown)
+  assert.equal(appendRecords(shown, []), shown)
 })
 
 // ---------- cancelling ----------

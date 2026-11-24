@@ -4,9 +4,10 @@ import pytest
 from sqlalchemy.exc import IntegrityError
 
 from app.core.exceptions import ConflictError, InvalidInputError, NotFoundError, PayloadTooLargeError
+from app.domain import continuity
 from app.domain.imports import fingerprint
 from app.domain.parsing import whatsapp
-from app.infrastructure import conversation_repository
+from app.infrastructure import conversation_repository, import_repository
 from app.infrastructure.models import User
 from app.services import conversation_service
 
@@ -146,21 +147,17 @@ def test_another_user_may_import_the_same_file(db):
 
 
 def test_losing_a_race_after_the_check_is_a_conflict_and_the_session_survives(db, monkeypatch):
+    # Only possible without row locks (SQLite): both requests checked and decided before either wrote.
     user = add_user(db)
     first = import_chat(db, user).conversation.id
-    real_lookup = conversation_repository.get_conversation_by_hash
-    lookups = []
-
-    def check_runs_before_the_other_commit(session, user_id, content_hash):
-        lookups.append(content_hash)
-        return None if len(lookups) == 1 else real_lookup(session, user_id, content_hash)
-
-    monkeypatch.setattr(conversation_repository, "get_conversation_by_hash", check_runs_before_the_other_commit)
+    monkeypatch.setattr(import_repository, "find_completed", lambda *args: None)
+    monkeypatch.setattr(continuity, "decide", lambda chat, *args, **kwargs: continuity.Decision("create", continuity.Counts(3)))
 
     with pytest.raises(ConflictError, match="already been imported"):
         import_chat(db, user)
 
     assert [c.id for c in conversation_service.list_conversations(db, user)] == [first]
+    assert [b.reason for b, _ in import_repository.list_batches(db, user, offset=0, limit=5)] == ["already_imported", None]
 
 
 def test_other_database_errors_are_not_reported_as_duplicates(db, monkeypatch):

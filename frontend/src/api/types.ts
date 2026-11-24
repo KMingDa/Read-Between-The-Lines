@@ -82,10 +82,84 @@ export type MessagePage = {
   limit: number
 }
 
+export type ImportStatus = 'created' | 'appended' | 'unchanged' | 'needs_confirmation'
+
+/** Why an import was unchanged or asks first. A confirmed import repeats the reason it confirmed. */
+export type ImportReason =
+  | 'no_new_messages' // unchanged: the export ends where the conversation ends
+  | 'older_export' // unchanged: the export ends inside the conversation's history
+  | 'identical_looking'
+  | 'one_sided'
+  | 'ambiguous_position'
+  | 'multiple_conversations'
+  | 'history_differs'
+  | 'no_safe_boundary'
+  | 'date_order_differs'
+  | 'possible_match'
+
+export type ImportAction = 'append' | 'append_including_identical' | 'create_new'
+
+export type ConversationRef = {
+  id: number
+  title: string
+}
+
+export type ImportCounts = {
+  parsed: number // messages in the export
+  already_imported: number | null // export messages up to the end of the part already stored
+  changed_in_history: number | null // stored messages whose text differs in the export; the stored text is kept
+  safe: number | null // new messages added, or that "append" would add
+  skipped: number | null // new messages that look identical to stored ones, left out
+}
+
+export type MessagePreview = {
+  sent_at: WallClock
+  sender: string | null
+  content: string
+}
+
+/** One way to answer a needs_confirmation result, offered by the server. Cancelling is not one. */
+export type ImportChoice = {
+  action: ImportAction
+  conversation: ConversationRef | null // what an append adds to; null for create_new
+  date_order: DateOrder | null // how the added messages' dates are read; shown only, never sent back
+  new_count: number | null // append actions: how many messages it adds
+  skipped_count: number | null // identical-looking messages it leaves out
+}
+
 export type ImportResult = {
-  conversation: ConversationSummary
+  status: ImportStatus
+  reason: ImportReason | null
+  file_hash: string // sent back with a confirmation
+  conversation: ConversationSummary | null // created, appended to, unchanged, or the one candidate
+  counts: ImportCounts
+  identical_examples: MessagePreview[] // at most 5
+  choices: ImportChoice[] // needs_confirmation only
   detected_date_order: DateOrder
   date_order_ambiguous: boolean
   skipped_line_count: number
   warnings: string[]
+}
+
+export type ImportRecordStatus = ImportStatus | 'rejected' | 'failed'
+
+/** One import attempt, from the import history. It holds no message text. */
+export type ImportRecord = {
+  id: number
+  created_at: Instant
+  original_filename: string | null
+  conversation: ConversationRef | null
+  status: ImportRecordStatus
+  reason: string | null // an ImportReason, or why it was rejected or failed
+  parsed_count: number | null
+  added_count: number | null
+  skipped_count: number | null
+  changed_count: number | null
+}
+
+export type ImportHistoryPage = {
+  items: ImportRecord[] // newest first
+  total: number
+  offset: number
+  limit: number
 }

@@ -4,12 +4,14 @@ import { ApiError, SESSION_EXPIRED_MESSAGE, setToken, setUnauthorizedHandler } f
 import {
   deleteConversation,
   getConversation,
+  getImportHistory,
   getMessages,
+  IMPORT_HISTORY_PAGE_SIZE,
   importChat,
   listConversations,
   MESSAGE_PAGE_SIZE,
 } from './conversations.ts'
-import type { ConversationSummary, ImportResult } from './types.ts'
+import type { ConversationSummary, ImportHistoryPage, ImportResult } from './types.ts'
 import { fakeApi, headersOf, json, resetFakeApi } from '../testing/fakeApi.ts'
 
 const BASE = 'http://127.0.0.1:8000'
@@ -28,11 +30,41 @@ const SUMMARY: ConversationSummary = {
 }
 
 const IMPORT_RESULT: ImportResult = {
+  status: 'created',
+  reason: null,
+  file_hash: 'a'.repeat(64),
   conversation: SUMMARY,
+  counts: { parsed: 3, already_imported: null, changed_in_history: null, safe: null, skipped: null },
+  identical_examples: [],
+  choices: [],
   detected_date_order: 'day_first',
   date_order_ambiguous: false,
   skipped_line_count: 0,
   warnings: [],
+}
+
+const HISTORY_PAGE: ImportHistoryPage = {
+  items: [
+    {
+      id: 3,
+      created_at: '2026-11-24T07:00:00Z',
+      original_filename: 'WhatsApp Chat with Alex.txt',
+      conversation: { id: 7, title: 'Alex' },
+      status: 'appended',
+      reason: null,
+      parsed_count: 33,
+      added_count: 3,
+      skipped_count: 0,
+      changed_count: 0,
+    },
+  ],
+  total: 1,
+  offset: 0,
+  limit: 50,
+}
+
+function sentFields(): [string, FormDataEntryValue][] {
+  return [...(lastCall().init.body as FormData).entries()].filter(([name]) => name !== 'file')
 }
 
 function chatFile(): File {
@@ -80,6 +112,53 @@ test('importChat leaves out date_order unless one is chosen', async () => {
 
   await importChat(chatFile(), { dateOrder: 'month_first' })
   assert.equal((lastCall().init.body as FormData).get('date_order'), 'month_first')
+})
+
+test('importChat sends a confirmation as the fields the server checks it with', async () => {
+  fakeApi.respond = () => json(200, IMPORT_RESULT)
+  const hash = 'b'.repeat(64)
+
+  await importChat(chatFile(), {
+    dateOrder: 'day_first',
+    confirmation: { action: 'append', fileHash: hash, reason: 'identical_looking', conversationId: 7, newCount: 3 },
+  })
+
+  assert.deepEqual(sentFields(), [
+    ['date_order', 'day_first'],
+    ['action', 'append'],
+    ['expected_file_hash', hash],
+    ['expected_reason', 'identical_looking'],
+    ['conversation_id', '7'],
+    ['expected_new_count', '3'],
+  ])
+})
+
+test('a create_new confirmation names no conversation and no count; an automatic import sends none of it', async () => {
+  fakeApi.respond = () => json(201, IMPORT_RESULT)
+
+  await importChat(chatFile(), { confirmation: { action: 'create_new', fileHash: 'c'.repeat(64), reason: 'possible_match' } })
+  assert.deepEqual(sentFields(), [
+    ['action', 'create_new'],
+    ['expected_file_hash', 'c'.repeat(64)],
+    ['expected_reason', 'possible_match'],
+  ])
+
+  await importChat(chatFile())
+  assert.deepEqual(sentFields(), [])
+})
+
+// ---------- import history ----------
+
+test('getImportHistory asks for the newest 50 by default, or a chosen page', async () => {
+  fakeApi.respond = () => json(200, HISTORY_PAGE)
+
+  assert.deepEqual(await getImportHistory(), HISTORY_PAGE)
+  assert.equal(lastCall().url, `${BASE}/api/imports?offset=0&limit=${IMPORT_HISTORY_PAGE_SIZE}`)
+  assert.equal(IMPORT_HISTORY_PAGE_SIZE, 50)
+
+  await getImportHistory({ offset: 50, limit: 10 })
+  assert.equal(lastCall().url, `${BASE}/api/imports?offset=50&limit=10`)
+  assert.deepEqual(headersOf(lastCall()), { Authorization: 'Bearer token-1' })
 })
 
 // ---------- reading ----------

@@ -2,6 +2,7 @@
 
 import pytest
 
+from app.domain.imports import fingerprint
 from app.main import app
 
 ERROR = {"$ref": "#/components/schemas/ErrorResponse"}
@@ -11,7 +12,10 @@ CONVERSATION = "/api/conversations/{conversation_id}"
 # 422 on detail, messages and delete is FastAPI's own validation of the path and query
 # parameters (e.g. a non-integer conversation_id); it was already documented before.
 DOCUMENTED = {
-    ("post", "/api/conversations/import"): {"201": None, "401": ERROR, "409": ERROR, "413": ERROR, "422": "either"},
+    ("post", "/api/conversations/import"): {
+        "200": None, "201": None, "401": ERROR, "404": ERROR, "409": ERROR, "413": ERROR, "422": "either",
+    },
+    ("get", "/api/imports"): {"200": None, "401": ERROR, "422": VALIDATION_ERROR},
     ("get", "/api/conversations"): {"200": None, "401": ERROR},
     ("get", CONVERSATION): {"200": None, "401": ERROR, "404": ERROR, "422": VALIDATION_ERROR},
     ("get", CONVERSATION + "/messages"): {"200": None, "401": ERROR, "404": ERROR, "422": VALIDATION_ERROR},
@@ -65,12 +69,22 @@ def test_documented_examples_are_what_the_api_returns(client):
 
     chat = b"10/10/2026, 21:01 - Alex: hi\n"
     assert upload(chat).status_code == 201
+    other = "10/10/2026, 21:02 - Alex: hi\n"
+    confirm_append_to_a_missing_conversation = client.post(
+        "/api/conversations/import",
+        files={"file": ("other.txt", other.encode(), "text/plain")},
+        data={"action": "append", "expected_file_hash": fingerprint(other), "expected_reason": "identical_looking",
+              "conversation_id": "999", "expected_new_count": "1"},
+        headers=headers,
+    )
     actual = {
         ("get", "/api/conversations", "401"): client.get("/api/conversations"),
         ("get", CONVERSATION, "404"): client.get("/api/conversations/999", headers=headers),
         ("get", CONVERSATION + "/messages", "404"): client.get("/api/conversations/999/messages", headers=headers),
         ("delete", CONVERSATION, "404"): client.delete("/api/conversations/999", headers=headers),
+        ("post", "/api/conversations/import", "404"): confirm_append_to_a_missing_conversation,
         ("post", "/api/conversations/import", "409"): upload(chat),
+        ("get", "/api/imports", "401"): client.get("/api/imports"),
         ("post", "/api/conversations/import", "413"): upload(b"x" * (5 * 1024 * 1024 + 1), "big.txt"),
         ("post", "/api/conversations/import", "422"): upload(b"", "empty.txt"),
     }

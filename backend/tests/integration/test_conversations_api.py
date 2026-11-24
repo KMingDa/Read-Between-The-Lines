@@ -10,7 +10,8 @@ from sqlalchemy import create_engine, func, select
 from sqlalchemy.orm import sessionmaker
 
 from app.api.deps import get_db
-from app.domain.parsing import whatsapp
+from app.domain import continuity
+from app.domain.imports import fingerprint
 from app.infrastructure import conversation_repository
 from app.infrastructure.models import Base, ConversationMessage
 from app.main import app
@@ -58,7 +59,11 @@ def test_import_returns_201_with_the_conversation_and_the_parse_report(client, a
 
     assert response.status_code == 201
     body = response.json()
-    assert list(body) == ["conversation", "detected_date_order", "date_order_ambiguous", "skipped_line_count", "warnings"]
+    assert list(body) == [
+        "status", "reason", "file_hash", "conversation", "counts", "identical_examples", "choices",
+        "detected_date_order", "date_order_ambiguous", "skipped_line_count", "warnings",
+    ]
+    assert (body["status"], body["reason"], body["identical_examples"], body["choices"]) == ("created", None, [], [])
     assert (body["detected_date_order"], body["date_order_ambiguous"], body["skipped_line_count"], body["warnings"]) == (
         "day_first", False, 0, [],
     )
@@ -189,7 +194,8 @@ def test_a_user_without_conversations_gets_200_and_an_empty_list(client, alice):
 
 def test_list_shows_only_the_users_conversations_newest_first(client, alice, bob):
     older = upload(client, alice).json()["conversation"]["id"]
-    newer = upload(client, alice, data=b"10/10/2026, 22:00 - Alex: another chat").json()["conversation"]["id"]
+    # Another contact: "Alex" again with the same people would be a possible match, which asks first.
+    newer = upload(client, alice, data=b"10/10/2026, 22:00 - Bea: another chat", filename="WhatsApp Chat with Bea.txt").json()["conversation"]["id"]
     upload(client, bob)
 
     assert [c["id"] for c in client.get("/api/conversations", headers=alice).json()] == [newer, older]
@@ -312,13 +318,24 @@ def concurrent_db(request, tmp_path):
 def test_concurrent_uploads_of_the_same_file_store_one_conversation(concurrent_db, monkeypatch):
     client = TestClient(app)
     headers = login(client)
-    both_checked = threading.Barrier(2, timeout=10)
+    both = threading.Barrier(2, timeout=10)
+    if concurrent_db.kw["bind"].dialect.name == "postgresql":
+        # Both arrive at the user lock together: the second waits, then sees the first's import.
+        def hash_then_wait(text):
+            both.wait()
+            return fingerprint(text)
 
-    def parse_after_both_passed_the_duplicate_check(text, date_order=None):
-        both_checked.wait()
-        return whatsapp.parse_whatsapp_chat(text, date_order)
+        monkeypatch.setattr(conversation_service, "fingerprint", hash_then_wait)
+    else:
+        # SQLite has no row locks: both decide to create, and the unique content_hash stops the second.
+        real_decide = continuity.decide
 
-    monkeypatch.setattr(conversation_service, "parse_whatsapp_chat", parse_after_both_passed_the_duplicate_check)
+        def decide_then_wait(*args, **kwargs):
+            decision = real_decide(*args, **kwargs)
+            both.wait()
+            return decision
+
+        monkeypatch.setattr(continuity, "decide", decide_then_wait)
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         responses = list(pool.map(lambda _: upload(client, headers), range(2)))

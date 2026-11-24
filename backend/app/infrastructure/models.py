@@ -2,7 +2,7 @@
 
 from datetime import datetime
 
-from sqlalchemy import CheckConstraint, DateTime, ForeignKey, String, Text, UniqueConstraint, func
+from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Index, String, Text, UniqueConstraint, func
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
@@ -76,6 +76,8 @@ class ConversationMessage(Base):
     __tablename__ = "messages"
     __table_args__ = (
         UniqueConstraint("conversation_id", "position", name="uq_messages_conversation_id_position"),
+        # Finds stored messages by time when a newer export is matched against a conversation.
+        Index("ix_messages_conversation_id_sent_at", "conversation_id", "sent_at"),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -86,3 +88,35 @@ class ConversationMessage(Base):
     sent_at: Mapped[datetime] = mapped_column(DateTime(timezone=False))
     sender: Mapped[str | None] = mapped_column(Text)  # TEXT: parsed names have no length limit
     content: Mapped[str] = mapped_column(Text)
+
+
+class ImportBatch(Base):
+    """One import attempt and its outcome: the import history. The uploaded file is never stored.
+
+    Rows of a deleted conversation go with it (ON DELETE CASCADE), so its file can be imported again.
+    """
+
+    __tablename__ = "import_batches"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('created', 'appended', 'unchanged', 'needs_confirmation', 'rejected', 'failed')",
+            name="ck_import_batches_status",
+        ),
+        Index("ix_import_batches_user_id_file_hash", "user_id", "file_hash"),  # the duplicate-file check
+        Index("ix_import_batches_conversation_id", "conversation_id"),  # the cascade from conversations
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
+    # None when no single conversation was involved, or when it was written before the import lock
+    conversation_id: Mapped[int | None] = mapped_column(ForeignKey("conversations.id", ondelete="CASCADE"))
+    file_hash: Mapped[str | None] = mapped_column(String(64))  # fingerprint(); None if the file was unreadable
+    original_filename: Mapped[str | None] = mapped_column(String(255))  # None if the name was unusable
+    status: Mapped[str] = mapped_column(String(20))
+    reason: Mapped[str | None] = mapped_column(String(40))  # e.g. identical_looking, already_imported
+    parsed_count: Mapped[int | None]  # messages in the export
+    added_count: Mapped[int | None]  # messages written
+    skipped_count: Mapped[int | None]  # identical-looking messages left out
+    changed_count: Mapped[int | None]  # matched messages whose text differs; the stored text was kept
+    first_position: Mapped[int | None]  # position of the first message written
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

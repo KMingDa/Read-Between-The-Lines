@@ -1,14 +1,16 @@
-from fastapi import APIRouter, Depends, Form, Query, UploadFile, status
+from fastapi import APIRouter, Depends, Form, Query, Response, UploadFile, status
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user, get_db
 from app.api.schemas.conversations import (
     ConversationDetail,
     ConversationSummary,
+    ImportReason,
     ImportResponse,
     MessagePage,
 )
 from app.api.schemas.errors import UNAUTHORIZED, error_response
+from app.domain.continuity import Action
 from app.domain.entities import DateOrder
 from app.infrastructure.models import User
 from app.services import conversation_service
@@ -22,9 +24,27 @@ NOT_FOUND = {
         conversation_service.NOT_FOUND,
     )
 }
-IMPORT_ERRORS = {
+IMPORT_RESPONSES = {
+    201: {"description": "A new conversation was created (`status`: `created`)."},
+    200: {
+        "model": ImportResponse,
+        "description": (
+            "Nothing new was created: new messages were added to an existing conversation "
+            "(`appended`), the export had nothing new (`unchanged`), or the user must choose first "
+            "(`needs_confirmation`: send the file again with `action` and the other fields from one "
+            "of `choices`)."
+        ),
+    },
     **UNAUTHORIZED,
-    409: error_response("This user has already imported the same chat.", conversation_service.ALREADY_IMPORTED),
+    404: error_response(
+        "A confirmation names a conversation that does not exist or belongs to another user.",
+        conversation_service.NOT_FOUND,
+    ),
+    409: error_response(
+        "This user already imported the same file; or a confirmation no longer matches what a fresh "
+        "check decides (another file, or the conversations changed): check the file again.",
+        conversation_service.ALREADY_IMPORTED,
+    ),
     413: error_response("The file is larger than 5 MB.", "The file is larger than 5 MB."),
     422: {
         "description": (
@@ -46,10 +66,17 @@ IMPORT_ERRORS = {
 }
 
 
-@router.post("/import", status_code=status.HTTP_201_CREATED, responses=IMPORT_ERRORS)
+@router.post("/import", status_code=status.HTTP_201_CREATED, responses=IMPORT_RESPONSES)
 def import_conversation(
+    response: Response,
     file: UploadFile,
     date_order: DateOrder | None = Form(default=None),  # leave out to detect it from the file
+    # A confirmation of a needs_confirmation answer; leave all of these out for a normal import.
+    action: Action | None = Form(default=None),
+    expected_file_hash: str | None = Form(default=None, max_length=64),
+    expected_reason: ImportReason | None = Form(default=None),
+    conversation_id: int | None = Form(default=None, ge=1),  # append actions only
+    expected_new_count: int | None = Form(default=None, ge=0),  # append actions only
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> ImportResponse:
@@ -57,8 +84,19 @@ def import_conversation(
     # must also cap request bodies at the reverse proxy or web server.
     data = file.file.read(conversation_service.MAX_IMPORT_BYTES + 1)
     result = conversation_service.import_whatsapp_export(
-        db, user_id=user.id, filename=file.filename, data=data, date_order=date_order
+        db,
+        user_id=user.id,
+        filename=file.filename,
+        data=data,
+        date_order=date_order,
+        action=action,
+        expected_file_hash=expected_file_hash,
+        expected_reason=expected_reason,
+        conversation_id=conversation_id,
+        expected_new_count=expected_new_count,
     )
+    if result.status != "created":
+        response.status_code = status.HTTP_200_OK
     return ImportResponse.from_result(result)
 
 

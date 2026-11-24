@@ -2,15 +2,16 @@
 (`pytest -m postgres`). Every test runs on both."""
 
 import time
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 
 import pytest
-from sqlalchemy import delete, event, func, select
+from sqlalchemy import delete, event, func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker
 
 from app.domain.entities import Message, ParsedChat
 from app.infrastructure import conversation_repository as repo
+from app.infrastructure import import_repository as imports
 from app.infrastructure.models import Conversation, ConversationMessage, User
 
 HASH_A = "a" * 64
@@ -298,6 +299,168 @@ def test_deleting_a_user_removes_their_conversations_and_messages(session_factor
         assert count(db, Conversation) == 1
         assert count(db, ConversationMessage) == 2
         assert repo.get_conversation(db, bob, bobs) is not None
+
+
+# ---------- reading for incremental imports ----------
+
+def test_tails_are_each_conversations_last_messages_and_only_the_users(session_factory):
+    with session_factory() as db:
+        alice, bob = add_user(db, "alice@example.com"), add_user(db, "bob@example.com")
+        long = add(db, alice, [Message(at(9, i), "Alex", f"m{i}") for i in range(5)], content_hash=HASH_A).id
+        short = add(db, alice, content_hash=HASH_B).id  # two messages, fewer than asked for
+        add(db, bob, content_hash=HASH_A)
+        db.commit()
+
+        tails = repo.UserConversations(db, alice).tails(3)
+
+        assert {cid: [(m.position, m.content) for m in tail] for cid, tail in tails.items()} == {
+            long: [(2, "m2"), (3, "m3"), (4, "m4")],
+            short: [(0, "hi"), (1, "hey")],
+        }
+
+
+def test_messages_between_is_half_open_and_scoped_to_the_user(session_factory):
+    with session_factory() as db:
+        alice, bob = add_user(db, "alice@example.com"), add_user(db, "bob@example.com")
+        first = add(db, alice, [Message(at(9, i), "Alex", f"m{i}") for i in range(4)], content_hash=HASH_A).id
+        second = add(db, alice, [Message(at(9, 1), "Sam", "other chat")], content_hash=HASH_B).id
+        add(db, bob, [Message(at(9, 1), "Bob", "not alice's")])
+        db.commit()
+        store = repo.UserConversations(db, alice)
+
+        assert [(m.conversation_id, m.content) for m in store.messages_between(at(9, 1), at(9, 3))] == [
+            (first, "m1"), (first, "m2"), (second, "other chat"),
+        ]
+        assert [m.content for m in store.messages_between(at(9, 1), at(9, 3), first)] == ["m1", "m2"]
+
+
+def test_run_and_participants_of_one_conversation(session_factory):
+    with session_factory() as db:
+        alice, bob = add_user(db, "alice@example.com"), add_user(db, "bob@example.com")
+        conversation_id = add(db, alice, [Message(at(9, i), s, f"m{i}") for i, s in enumerate(["Alex", None, "Sam", "Alex"])]).id
+        db.commit()
+
+        assert [m.position for m in repo.UserConversations(db, alice).run(conversation_id, 1, 2)] == [1, 2]
+        assert repo.UserConversations(db, alice).participants(conversation_id) == ["Alex", "Sam"]
+        assert repo.UserConversations(db, bob).run(conversation_id, 0, 5) == []
+        assert [c.id for c in repo.UserConversations(db, alice).conversations()] == [conversation_id]
+        assert repo.UserConversations(db, bob).conversations() == []
+
+
+# ---------- appending ----------
+
+def test_appending_continues_the_positions_and_widens_the_time_range(session_factory):
+    with session_factory() as db:
+        user = add_user(db)
+        conversation = add(db, user)  # 09:00 Alex "hi", 09:05 Sam "hey"
+        db.commit()
+
+        added = repo.append_messages(db, conversation, [
+            Message(at(10), "Alex", "later"),
+            Message(at(8), "Sam", "after the clocks went back"),
+        ])
+        db.commit()
+
+        assert added is True
+        assert [(m.position, m.content) for m in repo.get_messages(db, user, conversation.id)] == [
+            (0, "hi"), (1, "hey"), (2, "later"), (3, "after the clocks went back"),
+        ]
+        db.refresh(conversation)
+        assert (conversation.message_count, conversation.first_message_at, conversation.last_message_at) == (
+            4, at(8), at(10),
+        )
+
+
+def test_appending_writes_nothing_when_the_stored_count_changed(session_factory):
+    with session_factory() as db:
+        user = add_user(db)
+        conversation = add(db, user)
+        db.commit()
+        db.execute(  # someone else's write, which the in-memory conversation has not seen
+            update(Conversation).where(Conversation.id == conversation.id).values(message_count=5)
+            .execution_options(synchronize_session=False)
+        )
+
+        assert repo.append_messages(db, conversation, [Message(at(10), "Alex", "later")]) is False
+        assert count(db, ConversationMessage) == 2
+
+
+def test_appending_to_a_deleted_conversation_writes_nothing(session_factory):
+    with session_factory() as db:
+        user = add_user(db)
+        conversation = add(db, user)
+        db.commit()
+        db.execute(delete(Conversation).where(Conversation.id == conversation.id))
+
+        assert repo.append_messages(db, conversation, [Message(at(10), "Alex", "later")]) is False
+        assert count(db, ConversationMessage) == 0
+
+
+def test_appending_nothing_is_a_programming_error(session_factory):
+    with session_factory() as db:
+        conversation = add(db, add_user(db))
+
+        with pytest.raises(ValueError):
+            repo.append_messages(db, conversation, [])
+
+
+# ---------- import history ----------
+
+def test_only_completed_imports_of_the_users_file_count(session_factory):
+    with session_factory() as db:
+        alice, bob = add_user(db, "alice@example.com"), add_user(db, "bob@example.com")
+        for status in ("needs_confirmation", "rejected", "failed"):
+            imports.add_batch(db, user_id=alice, file_hash=HASH_A, status=status)
+        imports.add_batch(db, user_id=bob, file_hash=HASH_B, status="created")
+        db.commit()
+
+        assert imports.find_completed(db, alice, HASH_A) is None  # incomplete attempts never block
+        assert imports.find_completed(db, alice, HASH_B) is None  # Bob's file
+
+        for status in ("created", "appended", "unchanged"):
+            batch = imports.add_batch(db, user_id=alice, file_hash=status.ljust(64, "x"), status=status)
+            db.commit()
+            assert imports.find_completed(db, alice, status.ljust(64, "x")).id == batch.id
+
+
+def test_history_is_the_users_own_newest_first_with_conversation_titles(session_factory):
+    with session_factory() as db:
+        alice, bob = add_user(db, "alice@example.com"), add_user(db, "bob@example.com")
+        conversation = add(db, alice)
+        older = imports.add_batch(db, user_id=alice, conversation_id=conversation.id, status="created",
+                                  created_at=datetime(2026, 11, 1, tzinfo=UTC))
+        newer = imports.add_batch(db, user_id=alice, status="rejected", reason="invalid_file",
+                                  created_at=datetime(2026, 11, 2, tzinfo=UTC))
+        imports.add_batch(db, user_id=bob, status="failed")
+        db.commit()
+
+        rows = imports.list_batches(db, alice, offset=0, limit=10)
+
+        assert [(batch.id, title) for batch, title in rows] == [(newer.id, None), (older.id, "Alex & Sam")]
+        assert imports.count_batches(db, alice) == 2
+        assert [b.id for b, _ in imports.list_batches(db, alice, offset=1, limit=10)] == [older.id]
+
+
+def test_a_deleted_conversation_takes_its_history_with_it(session_factory):
+    with session_factory() as db:
+        user = add_user(db)
+        conversation = add(db, user)
+        imports.add_batch(db, user_id=user, conversation_id=conversation.id, file_hash=HASH_A, status="created")
+        imports.add_batch(db, user_id=user, file_hash=HASH_A, status="rejected")
+        db.commit()
+
+        repo.delete_conversation(db, user, conversation.id)
+        db.commit()
+
+        assert [b.status for b, _ in imports.list_batches(db, user, offset=0, limit=10)] == ["rejected"]
+        assert imports.find_completed(db, user, HASH_A) is None  # the file can be imported again
+
+
+def test_the_database_rejects_an_unknown_import_status(session_factory):
+    with session_factory() as db:
+        imports.add_batch(db, user_id=add_user(db), status="imported")
+        with pytest.raises(IntegrityError, match="ck_import_batches_status"):
+            db.commit()
 
 
 # ---------- scale (PostgreSQL only) ----------

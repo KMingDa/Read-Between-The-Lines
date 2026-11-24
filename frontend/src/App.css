@@ -848,6 +848,7 @@ textarea:focus {
 }
 
 .secondary-button[aria-disabled='true'],
+.secondary-button:disabled,
 .danger-button[aria-disabled='true'] {
   cursor: not-allowed;
   opacity: 0.65;
@@ -1423,4 +1424,79 @@ a.secondary-button {
 .message-more .secondary-button:disabled {
   cursor: not-allowed;
   opacity: 0.65;
+}
+/* Import: the question asked before importing, and the import history */
+.import-question-counts {
+  margin-top: 14px;
+}
+
+.import-examples {
+  margin-top: 18px;
+}
+
+.import-examples h3 {
+  margin: 0 0 8px;
+  color: #252842;
+  font-size: 14px;
+  font-weight: 700;
+}
+
+.import-examples ul {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.import-examples li {
+  padding: 10px 12px;
+  border: 1px solid #eeeef5;
+  border-radius: 9px;
+  background: #fcfcff;
+  font-size: 13px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+
+.import-example-meta {
+  display: block;
+  color: #70748c;
+  font-size: 12px;
+}
+
+.import-example-text {
+  color: #252842;
+  white-space: pre-wrap;
+}
+
+.import-question .import-outcome {
+  margin-top: 18px;
+}
+
+.import-status {
+  font-weight: 700;
+}
+
+.import-status-needs_confirmation {
+  color: #7a5200;
+}
+
+.import-status-rejected,
+.import-status-failed {
+  color: #b42318;
+}
+
+.import-history-reason {
+  margin-bottom: 8px;
+  color: #63677f;
+  font-size: 14px;
+  line-height: 1.6;
+}
+
+.import-history:focus,
+.import-record:focus {
+  outline: 2px solid #6758d8; /* script moves focus here after older imports are loaded */
+  outline-offset: 3px;
+  border-radius: 6px;
 }
