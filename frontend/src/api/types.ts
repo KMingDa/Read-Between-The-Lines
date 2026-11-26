@@ -60,8 +60,10 @@ export type ConversationSummary = {
 }
 
 export type Participant = {
+  id: number | null // null: no profile and cannot be "You are"; the name is over 2,000 bytes, treated as malformed
   name: string
   message_count: number // system messages are not counted
+  is_self: boolean // saved as "You are"; at most one per conversation
 }
 
 export type ConversationDetail = ConversationSummary & {
@@ -162,4 +164,55 @@ export type ImportHistoryPage = {
   total: number
   offset: number
   limit: number
+}
+
+// ---------- profiles ----------
+
+export type FactCategory = 'communication_preference' | 'interaction_pattern' | 'background' | 'relationship_context'
+
+export type FactSetting = 'online' | 'in_person' | 'general'
+
+export type Metric = 'message_share' | 'typical_length' | 'sessions_started' | 'reply_time'
+
+/** One version of a fact. A measured fact (chat_observed) also has a metric, method, value, sample
+ *  and basis; the user's own notes (user_provided) have none of them. */
+export type ProfileFact = {
+  id: number
+  participant_id: number | null // null: about the relationship
+  source: 'chat_observed' | 'user_provided'
+  category: FactCategory
+  setting: FactSetting
+  statement: string
+  status: 'active' | 'superseded' | 'retired' // a profile shows active ones; history shows all
+  metric: Metric | null
+  method: number | null // the method version that produced the value
+  value: number | null // whole percent, characters or minutes
+  sample: Record<string, number> | null // the counts behind the value
+  basis_message_count: number | null // the conversation's messages when it was last confirmed
+  created_at: Instant
+  updated_at: Instant // last change of status or, for a measured fact, last confirmation
+  has_history: boolean // older versions exist
+}
+
+export type Measurement = {
+  message_count: number // the conversation's messages now
+  measured_message_count: number | null // what the measured facts cover; null until measured
+  method: number
+  out_of_date: boolean // true: refresh them
+}
+
+export type Profile = {
+  conversation: ConversationRef
+  participant: Participant | null // null: the relationship profile
+  participants: Participant[] // everyone in the conversation, most messages first
+  measurement: Measurement
+  measured_facts: ProfileFact[] // participant profiles only
+  notes: ProfileFact[] // the user's own, newest first
+}
+
+/** What the user writes for a note. */
+export type NoteFields = {
+  category: FactCategory
+  setting: FactSetting
+  statement: string
 }

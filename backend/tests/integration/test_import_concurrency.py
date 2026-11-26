@@ -1,6 +1,7 @@
 """Concurrent imports and deletions on the PostgreSQL test service (`pytest -m postgres`): the user
 lock serialises them, and the guarded message_count UPDATE catches a writer that skips the lock.
-SQLite cannot show any of this: it has no row locks."""
+PostgreSQL only: these tests watch a request wait for the row lock in pg_stat_activity, and SQLite's
+lock (BEGIN IMMEDIATE, see test_sqlite_locking.py) is one lock for the whole database."""
 
 import itertools
 import threading

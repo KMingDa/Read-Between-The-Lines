@@ -1500,3 +1500,165 @@ a.secondary-button {
   outline-offset: 3px;
   border-radius: 6px;
 }
+
+/* Profiles */
+.participant-list a {
+  color: #252842;
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.participant-list a:hover {
+  color: #6758d8;
+  text-decoration: underline;
+}
+
+.participant-list a:focus-visible,
+.profile-page a:focus-visible,
+.profile-fact:focus,
+.note-form textarea:focus-visible,
+.note-form select:focus-visible {
+  outline: 3px solid #6758d8;
+  outline-offset: 2px;
+  border-radius: 2px;
+}
+
+.participant-self {
+  color: #6758d8;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.conversation-muted a,
+.profile-page .conversation-muted a {
+  color: #6758d8;
+  font-weight: 600;
+}
+
+.profile-facts {
+  display: grid;
+  gap: 12px;
+  margin: 12px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.profile-fact {
+  padding: 14px 16px;
+  border: 1px solid #e8e9f2;
+  border-radius: 12px;
+  background: #ffffff;
+  overflow-wrap: anywhere;
+}
+
+.profile-fact-label {
+  margin: 0 0 4px;
+  color: #63677f;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.4px;
+  text-transform: uppercase;
+}
+
+.profile-fact-statement {
+  margin: 0;
+  color: #252842;
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.5;
+  white-space: pre-wrap;
+}
+
+.profile-fact-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 16px;
+  margin-top: 10px;
+}
+
+.profile-update {
+  margin-top: 12px;
+}
+
+.fact-history {
+  margin-top: 10px;
+}
+
+.fact-history-list {
+  margin: 8px 0 0;
+  padding: 0 0 0 18px;
+  color: #252842;
+  font-size: 14px;
+}
+
+.fact-history-list li + li {
+  margin-top: 10px;
+}
+
+.note-form {
+  display: grid;
+  gap: 8px;
+  margin-top: 16px;
+  padding: 14px 16px;
+  border: 1px dashed #dedfee;
+  border-radius: 12px;
+  background: #fcfcff;
+}
+
+.profile-fact .note-form {
+  margin-top: 0;
+  border: none;
+  padding: 0;
+  background: none;
+}
+
+.note-form-legend {
+  margin: 0;
+  color: #252842;
+  font-size: 14px;
+  font-weight: 700;
+}
+
+.note-form-field {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  color: #252842;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.note-form textarea,
+.note-form select {
+  min-width: 0;
+  max-width: 100%;
+  padding: 8px 10px;
+  border: 1px solid #dedfee;
+  border-radius: 9px;
+  background: #ffffff;
+  color: #252842;
+  font: inherit;
+  font-weight: 400;
+}
+
+.note-form textarea {
+  resize: vertical;
+}
+
+.note-form-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.note-form-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 14px;
+}
+
+.note-form .conversation-hint,
+.note-form .conversation-warning {
+  margin-top: 0;
+}

@@ -10,18 +10,35 @@ from collections.abc import Sequence
 from datetime import datetime
 
 from sqlalchemy import delete, func, insert, select, update
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
+from app.core.exceptions import ConflictError
 from app.domain.entities import Message, ParsedChat
+from app.infrastructure import database
 from app.infrastructure.models import Conversation, ConversationMessage, User
 
 
 def lock_user(db: Session, user_id: int) -> None:
-    """Serialise this user's imports and conversation deletions until the transaction ends.
+    """Serialise this user's writes (imports, deletions, profile changes) until the transaction ends.
 
-    SELECT ... FOR UPDATE on the user's row: another import or deletion by the same user waits here,
-    then reads everything this one committed. SQLite (tests only) has no row locks and skips it.
+    Call it before reading anything the write depends on. Another writer for the same user waits
+    here, then reads everything this one committed.
+    - PostgreSQL: SELECT ... FOR UPDATE on the user's row.
+    - SQLite (tests only) ignores FOR UPDATE, so the transaction starts with BEGIN IMMEDIATE instead:
+      SQLite's one write lock for the whole file. ConflictError (409) when it stays taken for the
+      whole busy timeout; nothing was written by then.
     """
+    connection = db.connection()
+    # pysqlite opens a transaction only for a write, so an open one already holds the write lock. The
+    # in-memory test database also shares one connection between sessions, where a second BEGIN fails.
+    if connection.dialect.name == "sqlite" and not connection.connection.dbapi_connection.in_transaction:
+        try:
+            connection.exec_driver_sql("BEGIN IMMEDIATE")
+        except OperationalError as error:
+            if database.is_busy(error):
+                raise ConflictError(database.BUSY) from None
+            raise
     db.execute(select(User.id).where(User.id == user_id).with_for_update())
 
 

@@ -14,6 +14,18 @@ export function stateAfterUnauthorized(previous: AuthState): AuthState {
   }
 }
 
+/** The state after Log out: no notice, and marked so the redirect to /login keeps no return address. */
+export function stateAfterLogout(): AuthState {
+  return { status: 'signed-out', notice: null, loggedOut: true }
+}
+
+/** The router state RequireAuth sends to /login: the page to come back to after logging in (see
+ * returnPath). None after Log out, so whoever logs in next starts at the start page rather than on
+ * the previous account's page; an expired session or a visit without one keeps it. */
+export function loginRedirectState<T>(state: AuthState, location: T): { from: T } | null {
+  return state.status === 'signed-out' && state.loggedOut ? null : { from: location }
+}
+
 /** Where to go after logging in: the page that sent the user to /login, else the start page. */
 export function returnPath(locationState: unknown): string {
   const from = (locationState as { from?: { pathname?: unknown; search?: unknown; hash?: unknown } } | null)

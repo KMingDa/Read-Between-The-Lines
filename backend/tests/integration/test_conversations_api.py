@@ -6,14 +6,14 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, func, select
+from sqlalchemy import func, select
 from sqlalchemy.orm import sessionmaker
 
 from app.api.deps import get_db
 from app.domain import continuity
 from app.domain.imports import fingerprint
 from app.infrastructure import conversation_repository
-from app.infrastructure.models import Base, ConversationMessage
+from app.infrastructure.models import ConversationMessage
 from app.main import app
 from app.services import conversation_service
 
@@ -207,7 +207,11 @@ def test_detail_includes_participants_without_system_messages(client, alice):
     body = client.get(f"/api/conversations/{conversation_id}", headers=alice).json()
 
     assert body["id"] == conversation_id
-    assert body["participants"] == [{"name": "Alex", "message_count": 1}, {"name": "Sam", "message_count": 1}]
+    assert [{key: p[key] for key in ("name", "message_count", "is_self")} for p in body["participants"]] == [
+        {"name": "Alex", "message_count": 1, "is_self": False}, {"name": "Sam", "message_count": 1, "is_self": False},
+    ]
+    assert all(isinstance(p["id"], int) for p in body["participants"])
+    assert set(body["participants"][0]) == {"id", "name", "message_count", "is_self"}
 
 
 def test_messages_keep_export_order_and_system_messages(client, alice):
@@ -289,53 +293,43 @@ def test_delete_returns_204_removes_the_messages_and_then_404(client, alice, db_
         assert db.scalar(select(func.count()).select_from(ConversationMessage)) == 0
 
 
-# ---------- concurrency (file-based SQLite by default; PostgreSQL with -m postgres) ----------
-
-@pytest.fixture(params=["sqlite-file", pytest.param("postgres", marks=pytest.mark.postgres)])
-def concurrent_db(request, tmp_path):
-    """A database where concurrent requests get their own connections."""
-    if request.param == "postgres":
-        session_factory = sessionmaker(bind=request.getfixturevalue("migrated_postgres"), autoflush=False)
-        engine = None
-    else:
-        engine = create_engine(
-            f"sqlite:///{tmp_path / 'race.db'}", connect_args={"check_same_thread": False}, hide_parameters=True
-        )
-        Base.metadata.create_all(engine)
-        session_factory = sessionmaker(bind=engine, autoflush=False)
-
-    def override_get_db():
-        with session_factory() as session:
-            yield session
-
-    app.dependency_overrides[get_db] = override_get_db
-    yield session_factory
-    app.dependency_overrides.clear()
-    if engine is not None:
-        engine.dispose()
-
+# ---------- concurrency (concurrent_db: file-based SQLite by default; PostgreSQL with -m postgres) ----------
 
 def test_concurrent_uploads_of_the_same_file_store_one_conversation(concurrent_db, monkeypatch):
     client = TestClient(app)
     headers = login(client)
     both = threading.Barrier(2, timeout=10)
-    if concurrent_db.kw["bind"].dialect.name == "postgresql":
-        # Both arrive at the user lock together: the second waits, then sees the first's import.
-        def hash_then_wait(text):
-            both.wait()
-            return fingerprint(text)
 
-        monkeypatch.setattr(conversation_service, "fingerprint", hash_then_wait)
-    else:
-        # SQLite has no row locks: both decide to create, and the unique content_hash stops the second.
-        real_decide = continuity.decide
+    # Both arrive at the user lock together: the second waits, then sees the first's import.
+    def hash_then_wait(text):
+        both.wait()
+        return fingerprint(text)
 
-        def decide_then_wait(*args, **kwargs):
-            decision = real_decide(*args, **kwargs)
-            both.wait()
-            return decision
+    monkeypatch.setattr(conversation_service, "fingerprint", hash_then_wait)
 
-        monkeypatch.setattr(continuity, "decide", decide_then_wait)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        responses = list(pool.map(lambda _: upload(client, headers), range(2)))
+
+    assert sorted(r.status_code for r in responses) == [201, 409]
+    assert [r.json()["detail"] for r in responses if r.status_code == 409][0].startswith("This chat has already been imported")
+    with concurrent_db() as db:
+        assert db.scalar(select(func.count()).select_from(ConversationMessage)) == 3
+
+
+def test_concurrent_uploads_that_skip_the_lock_are_stopped_by_the_unique_file_hash(concurrent_db, monkeypatch):
+    # Without the user lock both decide to create; the unique content_hash stops the second.
+    client = TestClient(app)
+    headers = login(client)
+    both = threading.Barrier(2, timeout=10)
+    real_decide = continuity.decide
+
+    def decide_then_wait(*args, **kwargs):
+        decision = real_decide(*args, **kwargs)
+        both.wait()
+        return decision
+
+    monkeypatch.setattr(conversation_repository, "lock_user", lambda db, user_id: None)
+    monkeypatch.setattr(continuity, "decide", decide_then_wait)
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         responses = list(pool.map(lambda _: upload(client, headers), range(2)))

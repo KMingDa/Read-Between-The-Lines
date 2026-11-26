@@ -131,3 +131,61 @@ def test_import_question_confirmation_and_history_as_the_frontend_sends_and_read
     assert set(page) == {"items", "total", "offset", "limit"}
     assert [set(item) for item in page["items"]] == [IMPORT_RECORD] * page["total"]
     assert [item["status"] for item in page["items"]] == ["rejected", "appended", "needs_confirmation", "created"]
+
+
+# frontend/src/api/types.ts: Participant, Profile, Measurement and ProfileFact.
+PARTICIPANT = {"id", "name", "message_count", "is_self"}
+PROFILE = {"conversation", "participant", "participants", "measurement", "measured_facts", "notes"}
+MEASUREMENT = {"message_count", "measured_message_count", "method", "out_of_date"}
+FACT = {
+    "id", "participant_id", "source", "category", "setting", "statement", "status", "metric", "method", "value",
+    "sample", "basis_message_count", "created_at", "updated_at", "has_history",
+}
+
+
+def test_profile_calls_as_the_frontend_sends_and_reads_them(client):
+    client.post("/api/register", json={"email": "jamie@example.com", "username": "jamie", "password": "CorrectHorse1"})
+    token = client.post("/api/login", json={"email": "jamie@example.com", "password": "CorrectHorse1"}).json()["access_token"]
+    headers = {"Authorization": f"Bearer {token}"}
+    chat = "".join(line(i, ("Jamie", "Taylor")[i % 2]) for i in range(20))
+    cid = client.post(
+        "/api/conversations/import", files={"file": ("WhatsApp Chat with Taylor.txt", chat.encode(), "text/plain")},
+        headers=headers,
+    ).json()["conversation"]["id"]
+
+    # getConversation: each participant has an id and is_self.
+    participants = client.get(f"/api/conversations/{cid}", headers=headers).json()["participants"]
+    assert [set(p) for p in participants] == [PARTICIPANT] * 2
+    jamie = participants[0]["id"]
+
+    # setSelf: PATCH {is_self} answers the participants as saved.
+    saved = client.patch(f"/api/conversations/{cid}/participants/{jamie}", json={"is_self": True}, headers=headers)
+    assert saved.status_code == 200 and [set(p) for p in saved.json()] == [PARTICIPANT] * 2
+
+    # getProfile (relationship and participant), then refreshMeasuredFacts when out_of_date.
+    relationship = client.get(f"/api/conversations/{cid}/profile", headers=headers).json()
+    assert set(relationship) == PROFILE and set(relationship["measurement"]) == MEASUREMENT
+    assert relationship["measurement"]["out_of_date"] is True
+    refreshed = client.post(f"/api/conversations/{cid}/profile/measured-facts/refresh", headers=headers)
+    assert refreshed.status_code == 200 and set(refreshed.json()) == MEASUREMENT
+    profile = client.get(f"/api/conversations/{cid}/participants/{jamie}/profile", headers=headers).json()
+    assert set(profile) == PROFILE and set(profile["participant"]) == PARTICIPANT
+    assert [set(fact) for fact in profile["measured_facts"]] == [FACT] * len(profile["measured_facts"]) != []
+
+    # addNote (participant and relationship), editNote with only the changed fields, getFactHistory, deleteNote.
+    note = {"category": "communication_preference", "setting": "online", "statement": "Prefers texting"}
+    added = client.post(f"/api/conversations/{cid}/participants/{jamie}/profile/facts", json=note, headers=headers)
+    assert added.status_code == 201 and set(added.json()) == FACT
+    about_us = client.post(f"/api/conversations/{cid}/profile/facts", json=note, headers=headers)
+    assert about_us.status_code == 201 and about_us.json()["participant_id"] is None
+    fact_id = added.json()["id"]
+    edited = client.patch(f"/api/conversations/{cid}/profile-facts/{fact_id}", json={"setting": "general"}, headers=headers)
+    assert edited.status_code == 200 and set(edited.json()) == FACT
+    history = client.get(f"/api/conversations/{cid}/profile-facts/{edited.json()['id']}/history", headers=headers)
+    assert [set(version) for version in history.json()] == [FACT] * 2
+
+    # A stale edit (another tab) is a 409 with a string detail, like every error.
+    stale = client.patch(f"/api/conversations/{cid}/profile-facts/{fact_id}", json={"statement": "x"}, headers=headers)
+    assert stale.status_code == 409 and isinstance(stale.json()["detail"], str)
+    deleted = client.delete(f"/api/conversations/{cid}/profile-facts/{edited.json()['id']}", headers=headers)
+    assert deleted.status_code == 204

@@ -5,7 +5,7 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-from app.api.routes import analysis, auth, conversations, imports
+from app.api.routes import analysis, auth, conversations, imports, profiles
 from app.core.config import CORS_ORIGINS, get_settings
 from app.core.exceptions import (
     AppError,
@@ -58,6 +58,7 @@ app.include_router(auth.router)
 app.include_router(analysis.router)
 app.include_router(conversations.router)
 app.include_router(imports.router)
+app.include_router(profiles.router)
 
 
 @app.get("/health")

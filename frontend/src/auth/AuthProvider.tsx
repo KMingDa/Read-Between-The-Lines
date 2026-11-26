@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react'
 import type { ReactNode } from 'react'
 import { apiRequest, getToken, setToken, setUnauthorizedHandler } from '../api/client'
 import type { AuthUser, LoginResponse, RegisterResponse } from '../api/types'
-import { stateAfterUnauthorized } from './session'
+import { stateAfterLogout, stateAfterUnauthorized } from './session'
 import { AuthContext } from './useAuth'
 import type { AuthState } from './useAuth'
 
@@ -55,7 +55,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const logout = useCallback(() => {
     setToken(null)
-    setState({ status: 'signed-out', notice: null })
+    setState(stateAfterLogout())
   }, [])
 
   const value = useMemo(() => ({ state, login, register, logout }), [state, login, register, logout])

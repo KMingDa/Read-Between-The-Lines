@@ -31,8 +31,8 @@ const DETAIL: ConversationDetail = {
   date_order_ambiguous: false,
   imported_at: '2026-11-19T06:00:00.123456Z',
   participants: [
-    { name: 'Alex', message_count: 2 },
-    { name: 'Sam', message_count: 1 },
+    { id: 1, name: 'Alex', message_count: 2, is_self: false },
+    { id: 2, name: 'Sam', message_count: 1, is_self: true },
   ],
 }
 

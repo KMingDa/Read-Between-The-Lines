@@ -3,6 +3,7 @@ import { flushSync } from 'react-dom'
 import { Link, useNavigate, useParams } from 'react-router'
 import { deleteConversation, MESSAGE_PAGE_SIZE } from '../api/conversations'
 import { isNotFound, requestErrorMessage } from '../api/errors'
+import { setSelf } from '../api/profiles'
 import type { ChatMessage, ConversationDetail, Participant } from '../api/types'
 import { ConfirmDialog } from '../components/ConfirmDialog'
 import {
@@ -15,6 +16,7 @@ import {
 } from '../conversationView'
 import type { ConversationOutcome, MessagesOutcome } from '../conversationView'
 import { dateOrderLabel, formatCount, formatInstant, formatWallClock, sourceLabel } from '../format'
+import { participantPath, relationshipPath, selfChange, selfChangeError, withProfiles } from '../profileView'
 
 type View = { kind: 'loading' } | Exclude<ConversationOutcome, { kind: 'cancelled' }>
 
@@ -34,7 +36,6 @@ export function ConversationPage() {
 
 function ConversationView({ id }: { id: number }) {
   const [view, setView] = useState<View>({ kind: 'loading' })
-  const [me, setMe] = useState<string | null>(null) // the participant picked as "you": page memory only
   const headingRef = useRef<HTMLHeadingElement>(null)
   const request = useRef<AbortController | null>(null)
   const [deletion, setDeletion] = useState<Deletion | null>(null)
@@ -85,6 +86,13 @@ function ConversationView({ id }: { id: number }) {
     headingRef.current?.focus() // the Try again button is about to be replaced
     setView({ kind: 'loading' })
     load()
+  }
+
+  /** The participants as a saved "You are" change left them. */
+  function showParticipants(participants: Participant[]) {
+    setView((current) =>
+      current.kind === 'loaded' ? { ...current, conversation: { ...current.conversation, participants } } : current,
+    )
   }
 
   function askToDelete(button: HTMLButtonElement) {
@@ -143,8 +151,13 @@ function ConversationView({ id }: { id: number }) {
       {view.kind === 'loaded' && (
         <>
           <ConversationDetails conversation={view.conversation} onDelete={askToDelete} />
-          <Participants participants={view.conversation.participants} me={me} onChoose={setMe} />
-          <Messages conversationId={id} messages={view.messages} me={me} onRetry={retry} />
+          <Participants conversationId={id} participants={view.conversation.participants} onSaved={showParticipants} />
+          <Messages
+            conversationId={id}
+            messages={view.messages}
+            me={view.conversation.participants.find((participant) => participant.is_self)?.name ?? null}
+            onRetry={retry}
+          />
         </>
       )}
 
@@ -261,12 +274,40 @@ function ConversationDetails({ conversation, onDelete }: ConversationDetailsProp
 }
 
 type ParticipantsProps = {
+  conversationId: number
   participants: Participant[]
-  me: string | null
-  onChoose: (name: string | null) => void
+  onSaved: (participants: Participant[]) => void
 }
 
-function Participants({ participants, me, onChoose }: ParticipantsProps) {
+type Saving = { busy: boolean; error: string | null; pending: string | null } // pending: the option being saved
+
+function Participants({ conversationId, participants, onSaved }: ParticipantsProps) {
+  const [saving, setSaving] = useState<Saving>({ busy: false, error: null, pending: null })
+  const request = useRef<AbortController | null>(null)
+  const choosable = withProfiles(participants)
+  const me = choosable.find((participant) => participant.is_self) ?? null
+
+  // Leaving the page cancels a choice still being saved (the server may still save it).
+  useEffect(() => () => request.current?.abort(), [])
+
+  async function choose(value: string) {
+    if (saving.busy) return // one change at a time; the list shows the saved choice meanwhile
+    const change = selfChange(participants, value)
+    if (change === null) return // the current choice again, or "Not chosen" while nobody is chosen
+    const controller = new AbortController()
+    request.current = controller
+    setSaving({ busy: true, error: null, pending: value })
+    try {
+      const saved = await setSelf(conversationId, change.participantId, change.isSelf, { signal: controller.signal })
+      if (controller.signal.aborted) return
+      setSaving({ busy: false, error: null, pending: null })
+      onSaved(saved)
+    } catch (error) {
+      if (controller.signal.aborted) return
+      setSaving({ busy: false, error: selfChangeError(error), pending: null }) // shows the saved choice again
+    }
+  }
+
   return (
     <section className="conversation-section" aria-labelledby="participants-title">
       <h2 id="participants-title">Participants</h2>
@@ -277,7 +318,12 @@ function Participants({ participants, me, onChoose }: ParticipantsProps) {
           <ul className="participant-list">
             {participants.map((participant) => (
               <li key={participant.name}>
-                {participant.name}
+                {participant.id === null ? (
+                  participant.name // no profile to open
+                ) : (
+                  <Link to={participantPath(conversationId, participant.id)}>{participant.name}</Link>
+                )}
+                {participant.is_self && <span className="participant-self"> (you)</span>}
                 <span className="participant-count">{formatCount(participant.message_count, 'message')}</span>
               </li>
             ))}
@@ -285,20 +331,33 @@ function Participants({ participants, me, onChoose }: ParticipantsProps) {
           <label className="participant-picker">
             You are
             <select
-              value={me ?? ''}
+              value={saving.pending ?? (me === null ? '' : String(me.id))}
               aria-describedby="participant-picker-hint"
-              onChange={(event) => onChoose(event.target.value || null)}
+              aria-busy={saving.busy}
+              onChange={(event) => void choose(event.target.value)}
             >
               <option value="">Not chosen</option>
-              {participants.map((participant) => (
-                <option key={participant.name} value={participant.name}>
+              {choosable.map((participant) => (
+                <option key={participant.id} value={String(participant.id)}>
                   {participant.name}
                 </option>
               ))}
             </select>
           </label>
           <p id="participant-picker-hint" className="conversation-hint">
-            Your messages are then shown on the right. The choice is not saved.
+            Your messages are then shown on the right. The choice is saved for this conversation.
+          </p>
+          <p className="visually-hidden" role="status">
+            {saving.busy ? 'Saving your choice...' : ''}
+          </p>
+          {saving.error && (
+            <p className="conversation-warning" role="alert">
+              {saving.error}
+            </p>
+          )}
+          <p className="conversation-muted">
+            Open a name for their profile, or the <Link to={relationshipPath(conversationId)}>relationship profile</Link>{' '}
+            for notes about the conversation as a whole.
           </p>
         </>
       )}

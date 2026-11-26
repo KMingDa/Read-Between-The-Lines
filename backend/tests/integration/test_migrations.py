@@ -158,7 +158,160 @@ EXPECTED_IMPORT_BATCHES = {
     ],
     "id_sequence": ("public.import_batches_id_seq", "integer"),
 }
-ALL_TABLES = {"alembic_version", "users", "conversations", "messages", "import_batches"}
+
+# 0004: the S1 design's SQL, as PostgreSQL reports it back.
+EXPECTED_PARTICIPANTS = {
+    "columns": [
+        ("id", "integer", None, "NO", "nextval('participants_id_seq'::regclass)"),
+        ("conversation_id", "integer", None, "NO", None),
+        ("sender", "text", None, "NO", None),
+        ("is_self", "boolean", None, "NO", "false"),
+        ("measured_message_count", "integer", None, "YES", None),
+        ("measured_method_version", "integer", None, "YES", None),
+        ("created_at", "timestamp with time zone", None, "NO", "now()"),
+    ],
+    "constraints": [
+        ("ck_participants_measured_count", "CHECK (((measured_message_count IS NULL) OR (measured_message_count >= 0)))"),
+        (
+            "ck_participants_measured_together",
+            "CHECK (((measured_message_count IS NULL) = (measured_method_version IS NULL)))",
+        ),
+        (
+            "ck_participants_method_version",
+            "CHECK (((measured_method_version IS NULL) OR (measured_method_version >= 1)))",
+        ),
+        ("ck_participants_sender_not_empty", "CHECK ((length(sender) > 0))"),
+        (
+            "participants_conversation_id_fkey",
+            "FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE",
+        ),
+        ("participants_pkey", "PRIMARY KEY (id)"),
+        ("uq_participants_conversation_id_sender", "UNIQUE (conversation_id, sender)"),
+        ("uq_participants_id_conversation_id", "UNIQUE (id, conversation_id)"),
+    ],
+    "indexes": [
+        ("participants_pkey", "CREATE UNIQUE INDEX participants_pkey ON public.participants USING btree (id)"),
+        (
+            "uq_participants_conversation_id_sender",
+            "CREATE UNIQUE INDEX uq_participants_conversation_id_sender "
+            "ON public.participants USING btree (conversation_id, sender)",
+        ),
+        (
+            "uq_participants_id_conversation_id",
+            "CREATE UNIQUE INDEX uq_participants_id_conversation_id ON public.participants USING btree (id, conversation_id)",
+        ),
+        (
+            "uq_participants_one_self",
+            "CREATE UNIQUE INDEX uq_participants_one_self ON public.participants USING btree (conversation_id) WHERE is_self",
+        ),
+    ],
+    "id_sequence": ("public.participants_id_seq", "integer"),
+}
+
+EXPECTED_PROFILE_FACTS = {
+    "columns": [
+        ("id", "integer", None, "NO", "nextval('profile_facts_id_seq'::regclass)"),
+        ("conversation_id", "integer", None, "NO", None),
+        ("participant_id", "integer", None, "YES", None),
+        ("source", "character varying", 20, "NO", None),
+        ("category", "character varying", 30, "NO", None),
+        ("setting", "character varying", 20, "NO", None),
+        ("statement", "text", None, "NO", None),
+        ("status", "character varying", 20, "NO", None),
+        ("metric", "character varying", 40, "YES", None),
+        ("data", "json", None, "YES", None),
+        ("basis_message_count", "integer", None, "YES", None),
+        ("superseded_by_id", "integer", None, "YES", None),
+        ("created_at", "timestamp with time zone", None, "NO", "now()"),
+        ("updated_at", "timestamp with time zone", None, "NO", "now()"),
+    ],
+    "constraints": [
+        ("ck_profile_facts_basis", "CHECK (((basis_message_count IS NULL) OR (basis_message_count >= 0)))"),
+        (
+            "ck_profile_facts_category",
+            "CHECK (((category)::text = ANY ((ARRAY['communication_preference'::character varying, "
+            "'interaction_pattern'::character varying, 'background'::character varying, "
+            "'relationship_context'::character varying])::text[])))",
+        ),
+        (
+            "ck_profile_facts_metric",
+            "CHECK (((metric IS NULL) OR ((metric)::text = ANY ((ARRAY['message_share'::character varying, "
+            "'typical_length'::character varying, 'sessions_started'::character varying, "
+            "'reply_time'::character varying])::text[]))))",
+        ),
+        (
+            "ck_profile_facts_retired_is_measured",
+            "CHECK ((((status)::text <> 'retired'::text) OR ((source)::text = 'chat_observed'::text)))",
+        ),
+        (
+            "ck_profile_facts_setting",
+            "CHECK (((setting)::text = ANY ((ARRAY['online'::character varying, 'in_person'::character varying, "
+            "'general'::character varying])::text[])))",
+        ),
+        (
+            "ck_profile_facts_shape",
+            "CHECK (((((source)::text = 'chat_observed'::text) AND (participant_id IS NOT NULL) AND "
+            "(metric IS NOT NULL) AND (data IS NOT NULL) AND (basis_message_count IS NOT NULL)) OR "
+            "(((source)::text = 'user_provided'::text) AND (metric IS NULL) AND (data IS NULL) AND "
+            "(basis_message_count IS NULL))))",
+        ),
+        ("ck_profile_facts_statement_length", "CHECK (((length(statement) >= 1) AND (length(statement) <= 500)))"),
+        (
+            "ck_profile_facts_status",
+            "CHECK (((status)::text = ANY ((ARRAY['active'::character varying, 'superseded'::character varying, "
+            "'retired'::character varying])::text[])))",
+        ),
+        ("ck_profile_facts_successor_is_newer", "CHECK (((superseded_by_id IS NULL) OR (superseded_by_id > id)))"),
+        (
+            "ck_profile_facts_superseded_has_successor",
+            "CHECK ((((status)::text = 'superseded'::text) = (superseded_by_id IS NOT NULL)))",
+        ),
+        (
+            "fk_profile_facts_participant",
+            "FOREIGN KEY (participant_id, conversation_id) REFERENCES participants(id, conversation_id) "
+            "ON DELETE CASCADE",
+        ),
+        (
+            "fk_profile_facts_successor",
+            "FOREIGN KEY (superseded_by_id, conversation_id) REFERENCES profile_facts(id, conversation_id) "
+            "ON DELETE CASCADE",
+        ),
+        (
+            "profile_facts_conversation_id_fkey",
+            "FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE",
+        ),
+        ("profile_facts_pkey", "PRIMARY KEY (id)"),
+        ("uq_profile_facts_id_conversation_id", "UNIQUE (id, conversation_id)"),
+        ("uq_profile_facts_superseded_by_id", "UNIQUE (superseded_by_id)"),
+    ],
+    "indexes": [
+        (
+            "ix_profile_facts_conversation_participant",
+            "CREATE INDEX ix_profile_facts_conversation_participant "
+            "ON public.profile_facts USING btree (conversation_id, participant_id, status)",
+        ),
+        ("profile_facts_pkey", "CREATE UNIQUE INDEX profile_facts_pkey ON public.profile_facts USING btree (id)"),
+        (
+            "uq_profile_facts_current_measure",
+            "CREATE UNIQUE INDEX uq_profile_facts_current_measure ON public.profile_facts USING btree "
+            "(participant_id, metric) WHERE (((source)::text = 'chat_observed'::text) AND "
+            "((status)::text = 'active'::text))",
+        ),
+        (
+            "uq_profile_facts_id_conversation_id",
+            "CREATE UNIQUE INDEX uq_profile_facts_id_conversation_id "
+            "ON public.profile_facts USING btree (id, conversation_id)",
+        ),
+        (
+            "uq_profile_facts_superseded_by_id",
+            "CREATE UNIQUE INDEX uq_profile_facts_superseded_by_id ON public.profile_facts USING btree (superseded_by_id)",
+        ),
+    ],
+    "id_sequence": ("public.profile_facts_id_seq", "integer"),
+}
+PROFILE_TABLES = {"participants", "profile_facts"}
+PHASE_3_TABLES = {"alembic_version", "users", "conversations", "messages", "import_batches"}
+ALL_TABLES = PHASE_3_TABLES | PROFILE_TABLES
 
 
 @pytest.fixture
@@ -286,7 +439,7 @@ def test_baseline_downgrade_refuses_and_rolls_back(engine):
     with engine.connect() as connection:
         assert table_names(connection) == ALL_TABLES
         assert connection.execute(text("SELECT count(*) FROM users")).scalar() == 1
-        assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar() == "0003"
+        assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar() == "0004"
 
 
 # ---------- full chain ----------
@@ -479,3 +632,89 @@ def test_the_database_rejects_an_unknown_import_status(engine):
         with engine.begin() as connection:
             connection.execute(text("INSERT INTO import_batches (user_id, status) VALUES (:user, 'imported')"),
                                {"user": add_user(connection)})
+
+
+# ---------- 0004: profiles ----------
+
+PHASE_3_DATA = ("users", "conversations", "messages", "import_batches")
+
+
+def table_hashes(connection: Connection, tables) -> dict[str, str]:
+    """A server-side digest of every row of each table, in id order: equal digests, equal rows."""
+    # Rows are hashed as text, and timestamptz text depends on the session's time zone, which another
+    # test may have left changed on a pooled connection.
+    connection.execute(text("SET LOCAL TIME ZONE 'UTC'"))
+    return {
+        table: connection.execute(text(
+            f"SELECT md5(coalesce(string_agg(t::text, '|' ORDER BY t.id), '')) FROM {table} t"
+        )).scalar()
+        for table in tables
+    }
+
+
+def add_phase_3_data(connection: Connection) -> None:
+    alice, bob = add_user(connection, "a@example.com"), add_user(connection, "b@example.com")
+    first = add_conversation(connection, alice, "a" * 64, message_count=2)
+    add_message(connection, first, 0)
+    add_message(connection, first, 1, sent_at="2026-10-10 09:05")
+    add_conversation(connection, bob, "b" * 64)
+    connection.execute(text(
+        "INSERT INTO import_batches (user_id, conversation_id, status, reason) "
+        "VALUES (:user, :conversation, 'appended', NULL), (:user, NULL, 'rejected', 'invalid_file')"
+    ), {"user": alice, "conversation": first})
+
+
+def test_profiles_add_only_what_the_design_says(engine):
+    upgrade(engine)
+
+    with engine.connect() as connection:
+        assert snapshot(connection, "participants") == EXPECTED_PARTICIPANTS
+        assert snapshot(connection, "profile_facts") == EXPECTED_PROFILE_FACTS
+        # and nothing that existed changed
+        assert snapshot(connection, "users") == EXPECTED_USERS
+        assert snapshot(connection, "conversations") == EXPECTED_CONVERSATIONS
+        indexes = sorted([*EXPECTED_MESSAGES["indexes"], MESSAGES_TIME_INDEX])
+        assert snapshot(connection, "messages") == dict(EXPECTED_MESSAGES, indexes=indexes)
+        assert snapshot(connection, "import_batches") == EXPECTED_IMPORT_BATCHES
+
+
+def test_upgrading_to_0004_changes_no_existing_row_and_backfills_nothing(engine):
+    upgrade(engine, "0003")
+    with engine.begin() as connection:
+        add_phase_3_data(connection)
+        before = table_hashes(connection, PHASE_3_DATA)
+
+    upgrade(engine)
+
+    with engine.connect() as connection:
+        assert table_hashes(connection, PHASE_3_DATA) == before
+        assert connection.execute(text("SELECT count(*) FROM participants")).scalar() == 0
+        assert connection.execute(text("SELECT count(*) FROM profile_facts")).scalar() == 0
+        assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar() == "0004"
+
+
+def test_downgrading_0004_removes_only_the_profile_tables(engine):
+    upgrade(engine)
+    with engine.begin() as connection:
+        add_phase_3_data(connection)
+        conversation = connection.execute(text("SELECT min(id) FROM conversations")).scalar()
+        participant = connection.execute(text(
+            "INSERT INTO participants (conversation_id, sender) VALUES (:conversation, 'Alex') RETURNING id"
+        ), {"conversation": conversation}).scalar()
+        connection.execute(text(
+            "INSERT INTO profile_facts (conversation_id, participant_id, source, category, setting, statement, status) "
+            "VALUES (:conversation, :participant, 'user_provided', 'background', 'general', 'Lives in Lisbon', 'active')"
+        ), {"conversation": conversation, "participant": participant})
+        before = table_hashes(connection, PHASE_3_DATA)
+
+    with engine.begin() as connection:
+        command.downgrade(alembic_config(connection), "0003")
+
+    with engine.connect() as connection:
+        assert table_names(connection) == PHASE_3_TABLES
+        assert table_hashes(connection, PHASE_3_DATA) == before
+        assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar() == "0003"
+    upgrade(engine)  # and up again
+    with engine.begin() as connection:
+        assert table_names(connection) == ALL_TABLES
+        command.check(alembic_config(connection))

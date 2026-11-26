@@ -60,6 +60,46 @@ def db(db_session_factory):
 
 
 @pytest.fixture
+def sqlite_file(tmp_path):
+    """Makes engines on one file-based SQLite database with the app's tables. Unlike the in-memory
+    database, every session gets its own connection, so SQLite's write lock really applies."""
+    path = tmp_path / "app.db"
+    engines = []
+
+    def make(*, timeout: float = 5.0) -> Engine:  # timeout: SQLite's busy timeout, in seconds
+        engine = create_engine(
+            f"sqlite:///{path}", connect_args={"check_same_thread": False, "timeout": timeout}, hide_parameters=True
+        )
+        event.listen(engine, "connect", _enable_sqlite_foreign_keys)
+        Base.metadata.create_all(engine)
+        engines.append(engine)
+        return engine
+
+    yield make
+    for engine in engines:
+        engine.dispose()
+
+
+@pytest.fixture(params=["sqlite-file", pytest.param("postgres", marks=pytest.mark.postgres)])
+def concurrent_db(request):
+    """The app on a database where concurrent requests get their own connections: file-based SQLite
+    by default, the migrated PostgreSQL test database with -m postgres. Yields its session factory."""
+    if request.param == "postgres":
+        bind = request.getfixturevalue("migrated_postgres")
+    else:
+        bind = request.getfixturevalue("sqlite_file")()
+    session_factory = sessionmaker(bind=bind, autoflush=False)
+
+    def override_get_db():
+        with session_factory() as session:
+            yield session
+
+    app.dependency_overrides[get_db] = override_get_db
+    yield session_factory
+    app.dependency_overrides.clear()
+
+
+@pytest.fixture
 def client(db_session_factory):
     def override_get_db():
         with db_session_factory() as session:

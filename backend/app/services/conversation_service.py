@@ -23,8 +23,9 @@ from app.domain import continuity
 from app.domain.entities import DateOrder, Message, ParsedChat
 from app.domain.imports import derive_title, fingerprint
 from app.domain.parsing.whatsapp import parse_whatsapp_chat
-from app.infrastructure import conversation_repository, import_repository
+from app.infrastructure import conversation_repository, database, import_repository
 from app.infrastructure.models import Conversation, ConversationMessage, ImportBatch
+from app.services import profile_service
 
 logger = logging.getLogger(__name__)
 
@@ -66,7 +67,7 @@ class ImportResult:
 @dataclass(frozen=True, slots=True)
 class ConversationOverview:
     conversation: Conversation
-    participants: list[tuple[str, int]]  # (sender, message count), most messages first
+    participants: list[profile_service.ParticipantView]  # most messages first
 
 
 @dataclass(frozen=True, slots=True)
@@ -227,7 +228,7 @@ def _create(
         _commit(db)
     except IntegrityError:
         db.rollback()
-        # Only possible without row locks (SQLite in tests): the same file committed meanwhile.
+        # Only possible when a writer skips the user lock: the same file committed meanwhile.
         if conversation_repository.get_conversation_by_hash(db, history["user_id"], history["file_hash"]) is not None:
             _record(db, history, "rejected", "already_imported")
             raise ConflictError(ALREADY_IMPORTED) from None
@@ -265,8 +266,9 @@ def list_conversations(db: Session, user_id: int) -> list[Conversation]:
 
 
 def get_conversation_detail(db: Session, user_id: int, conversation_id: int) -> ConversationOverview:
+    """The conversation and its participants, whose records are created here the first time."""
     conversation = _owned_conversation(db, user_id, conversation_id)
-    participants = conversation_repository.get_participants(db, user_id, conversation_id)
+    participants = profile_service.list_participants(db, user_id, conversation)
     return ConversationOverview(conversation=conversation, participants=participants)
 
 
@@ -286,7 +288,7 @@ def delete_conversation(db: Session, user_id: int, conversation_id: int) -> None
     conversation_repository.lock_user(db, user_id)
     if not conversation_repository.delete_conversation(db, user_id, conversation_id):
         raise NotFoundError(NOT_FOUND)
-    db.commit()
+    database.commit(db)
 
 
 def list_import_history(db: Session, user_id: int, *, offset: int, limit: int) -> HistoryPage:
@@ -393,7 +395,7 @@ def _commit(db: Session) -> None:
     deletion committed right after must not turn a finished import into an error."""
     db.expire_on_commit = False
     try:
-        db.commit()
+        database.commit(db)  # 409 (nothing written) when SQLite's lock stays busy
     finally:
         db.expire_on_commit = True
 

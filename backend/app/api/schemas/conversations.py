@@ -39,21 +39,23 @@ class ConversationSummary(BaseModel):
 
 
 class Participant(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int | None  # null: no profile and cannot be "You are"; the name is over 2,000 bytes, treated as malformed
     name: str
     message_count: int
+    is_self: bool  # the participant saved as "You are"; at most one per conversation
 
 
 class ConversationDetail(ConversationSummary):
-    participants: list[Participant]  # system messages are not counted
+    participants: list[Participant]  # most messages first; system messages are not counted
 
     @classmethod
     def from_overview(cls, overview: ConversationOverview) -> Self:
         summary = ConversationSummary.model_validate(overview.conversation)
         return cls(
             **summary.model_dump(),
-            participants=[
-                Participant(name=name, message_count=count) for name, count in overview.participants
-            ],
+            participants=[Participant.model_validate(participant) for participant in overview.participants],
         )
 
 

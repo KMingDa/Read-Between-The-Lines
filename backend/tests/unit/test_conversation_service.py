@@ -147,7 +147,7 @@ def test_another_user_may_import_the_same_file(db):
 
 
 def test_losing_a_race_after_the_check_is_a_conflict_and_the_session_survives(db, monkeypatch):
-    # Only possible without row locks (SQLite): both requests checked and decided before either wrote.
+    # Only possible when a writer skips the user lock: both requests checked and decided before either wrote.
     user = add_user(db)
     first = import_chat(db, user).conversation.id
     monkeypatch.setattr(import_repository, "find_completed", lambda *args: None)
@@ -186,7 +186,7 @@ def test_detail_includes_participants_without_system_messages(db):
     overview = conversation_service.get_conversation_detail(db, user, conversation_id)
 
     assert overview.conversation.id == conversation_id
-    assert overview.participants == [("Alex", 1), ("Sam", 1)]
+    assert [(p.name, p.message_count, p.is_self) for p in overview.participants] == [("Alex", 1, False), ("Sam", 1, False)]
 
 
 def test_a_page_past_the_end_is_empty_but_not_an_error(db):

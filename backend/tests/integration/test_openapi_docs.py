@@ -8,6 +8,9 @@ from app.main import app
 ERROR = {"$ref": "#/components/schemas/ErrorResponse"}
 VALIDATION_ERROR = {"$ref": "#/components/schemas/HTTPValidationError"}
 CONVERSATION = "/api/conversations/{conversation_id}"
+PROFILE = CONVERSATION + "/profile"
+PARTICIPANT = CONVERSATION + "/participants/{participant_id}"
+FACT = CONVERSATION + "/profile-facts/{fact_id}"
 
 # 422 on detail, messages and delete is FastAPI's own validation of the path and query
 # parameters (e.g. a non-integer conversation_id); it was already documented before.
@@ -20,6 +23,16 @@ DOCUMENTED = {
     ("get", CONVERSATION): {"200": None, "401": ERROR, "404": ERROR, "422": VALIDATION_ERROR},
     ("get", CONVERSATION + "/messages"): {"200": None, "401": ERROR, "404": ERROR, "422": VALIDATION_ERROR},
     ("delete", CONVERSATION): {"204": None, "401": ERROR, "404": ERROR, "422": VALIDATION_ERROR},
+    # profiles
+    ("patch", PARTICIPANT): {"200": None, "401": ERROR, "404": ERROR, "409": ERROR, "422": VALIDATION_ERROR},
+    ("get", PROFILE): {"200": None, "401": ERROR, "404": ERROR, "422": VALIDATION_ERROR},
+    ("get", PARTICIPANT + "/profile"): {"200": None, "401": ERROR, "404": ERROR, "422": VALIDATION_ERROR},
+    ("post", PROFILE + "/facts"): {"201": None, "401": ERROR, "404": ERROR, "422": VALIDATION_ERROR},
+    ("post", PARTICIPANT + "/profile/facts"): {"201": None, "401": ERROR, "404": ERROR, "422": VALIDATION_ERROR},
+    ("patch", FACT): {"200": None, "401": ERROR, "404": ERROR, "409": ERROR, "422": "either"},
+    ("delete", FACT): {"204": None, "401": ERROR, "404": ERROR, "409": ERROR, "422": "either"},
+    ("get", FACT + "/history"): {"200": None, "401": ERROR, "404": ERROR, "422": VALIDATION_ERROR},
+    ("post", PROFILE + "/measured-facts/refresh"): {"200": None, "401": ERROR, "404": ERROR, "422": VALIDATION_ERROR},
 }
 
 
@@ -92,6 +105,46 @@ def test_documented_examples_are_what_the_api_returns(client):
     for (method, path, status), response in actual.items():
         assert str(response.status_code) == status
         assert response.json() == example_of(method, path, status)
+
+
+def test_documented_profile_examples_are_what_the_api_returns(client):
+    client.post("/api/register", json={"email": "alice@example.com", "username": "alice", "password": "CorrectHorse1"})
+    token = client.post("/api/login", json={"email": "alice@example.com", "password": "CorrectHorse1"}).json()["access_token"]
+    headers = {"Authorization": f"Bearer {token}"}
+    chat = "".join(f"1{d}/10/2026, 09:0{i} - {('Alex', 'Sam')[i % 2]}: hi\n" for d in range(3, 9) for i in range(2))
+    cid = client.post("/api/conversations/import", files={"file": ("chat.txt", chat.encode(), "text/plain")},
+                      headers=headers).json()["conversation"]["id"]
+    client.post(f"/api/conversations/{cid}/profile/measured-facts/refresh", headers=headers)
+    alex = client.get(f"/api/conversations/{cid}", headers=headers).json()["participants"][0]["id"]
+    measured = client.get(f"/api/conversations/{cid}/participants/{alex}/profile", headers=headers).json()["measured_facts"][0]
+    note = {"category": "background", "setting": "general", "statement": "Lives in Lisbon"}
+
+    def at(path, **ids):
+        return path.format(conversation_id=ids.get("cid", cid), participant_id=ids.get("pid", alex), fact_id=ids.get("fid", 999))
+
+    actual = {
+        ("patch", PARTICIPANT, "404"): client.patch(at(PARTICIPANT, pid=999), json={"is_self": True}, headers=headers),
+        ("get", PROFILE, "404"): client.get(at(PROFILE, cid=999), headers=headers),
+        ("get", PARTICIPANT + "/profile", "404"): client.get(at(PARTICIPANT + "/profile", pid=999), headers=headers),
+        ("post", PROFILE + "/facts", "404"): client.post(at(PROFILE + "/facts", cid=999), json=note, headers=headers),
+        ("post", PARTICIPANT + "/profile/facts", "404"): client.post(
+            at(PARTICIPANT + "/profile/facts", pid=999), json=note, headers=headers
+        ),
+        ("patch", FACT, "404"): client.patch(at(FACT, cid=999), json={"statement": "x"}, headers=headers),
+        ("patch", FACT, "409"): client.patch(at(FACT), json={"statement": "x"}, headers=headers),
+        ("patch", FACT, "422"): client.patch(at(FACT, fid=measured["id"]), json={"statement": "x"}, headers=headers),
+        ("delete", FACT, "404"): client.delete(at(FACT, cid=999), headers=headers),
+        ("delete", FACT, "409"): client.delete(at(FACT), headers=headers),
+        ("delete", FACT, "422"): client.delete(at(FACT, fid=measured["id"]), headers=headers),
+        ("get", FACT + "/history", "404"): client.get(at(FACT + "/history"), headers=headers),
+        ("post", PROFILE + "/measured-facts/refresh", "404"): client.post(
+            at(PROFILE + "/measured-facts/refresh", cid=999), headers=headers
+        ),
+    }
+
+    for (method, path, status), response in actual.items():
+        assert str(response.status_code) == status, (method, path)
+        assert response.json() == example_of(method, path, status), (method, path)
 
 
 def test_the_list_form_of_the_import_422_is_fastapis_validation_error(client):

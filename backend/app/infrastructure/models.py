@@ -2,7 +2,21 @@
 
 from datetime import datetime
 
-from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Index, String, Text, UniqueConstraint, func
+from typing import Any
+
+from sqlalchemy import (
+    JSON,
+    CheckConstraint,
+    DateTime,
+    ForeignKey,
+    ForeignKeyConstraint,
+    Index,
+    String,
+    Text,
+    UniqueConstraint,
+    func,
+    text,
+)
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
@@ -120,3 +134,116 @@ class ImportBatch(Base):
     changed_count: Mapped[int | None]  # matched messages whose text differs; the stored text was kept
     first_position: Mapped[int | None]  # position of the first message written
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+# Profiles. Neither table has a user_id: ownership always comes from the conversation, and every
+# query joins conversations and filters by its user, exactly as for messages.
+
+
+class Participant(Base):
+    """One sender of one conversation, created the first time its participants are read.
+
+    measured_message_count and measured_method_version record the last refresh of the measured facts
+    (app.domain.chat_facts): how many messages it covered and which method it used. Both are NULL
+    until the first refresh, and are always set together.
+    """
+
+    __tablename__ = "participants"
+    __table_args__ = (
+        UniqueConstraint("conversation_id", "sender", name="uq_participants_conversation_id_sender"),
+        UniqueConstraint("id", "conversation_id", name="uq_participants_id_conversation_id"),  # target of facts' link
+        CheckConstraint("length(sender) > 0", name="ck_participants_sender_not_empty"),
+        CheckConstraint(
+            "measured_message_count IS NULL OR measured_message_count >= 0", name="ck_participants_measured_count"
+        ),
+        CheckConstraint(
+            "(measured_message_count IS NULL) = (measured_method_version IS NULL)",
+            name="ck_participants_measured_together",
+        ),
+        CheckConstraint(
+            "measured_method_version IS NULL OR measured_method_version >= 1", name="ck_participants_method_version"
+        ),
+        # At most one "You are" per conversation.
+        Index(
+            "uq_participants_one_self", "conversation_id", unique=True,
+            postgresql_where=text("is_self"), sqlite_where=text("is_self"),
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    conversation_id: Mapped[int] = mapped_column(ForeignKey("conversations.id", ondelete="CASCADE"))
+    sender: Mapped[str] = mapped_column(Text)  # exactly as in messages.sender
+    is_self: Mapped[bool] = mapped_column(server_default=text("false"))  # the participant marked "You are"
+    measured_message_count: Mapped[int | None]
+    measured_method_version: Mapped[int | None]
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class ProfileFact(Base):
+    """One version of a fact about a participant, or about the relationship when participant_id is None.
+
+    Each version points to the one that replaced it (superseded_by_id), so links run from older to
+    newer and the version without a successor is the current one (active, or retired for a measured
+    fact). Deleting a version cascades to every older version, so deleting the current one removes
+    its whole history. IDs only grow, so superseded_by_id > id keeps every history a straight chain.
+    """
+
+    __tablename__ = "profile_facts"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["participant_id", "conversation_id"], ["participants.id", "participants.conversation_id"],
+            ondelete="CASCADE", name="fk_profile_facts_participant",
+        ),
+        ForeignKeyConstraint(
+            ["superseded_by_id", "conversation_id"], ["profile_facts.id", "profile_facts.conversation_id"],
+            ondelete="CASCADE", name="fk_profile_facts_successor",
+        ),
+        UniqueConstraint("id", "conversation_id", name="uq_profile_facts_id_conversation_id"),
+        UniqueConstraint("superseded_by_id", name="uq_profile_facts_superseded_by_id"),
+        CheckConstraint("superseded_by_id IS NULL OR superseded_by_id > id", name="ck_profile_facts_successor_is_newer"),
+        CheckConstraint(
+            "(source = 'chat_observed' AND participant_id IS NOT NULL AND metric IS NOT NULL "
+            "AND data IS NOT NULL AND basis_message_count IS NOT NULL) "
+            "OR (source = 'user_provided' AND metric IS NULL AND data IS NULL AND basis_message_count IS NULL)",
+            name="ck_profile_facts_shape",
+        ),
+        CheckConstraint(
+            "metric IS NULL OR metric IN ('message_share', 'typical_length', 'sessions_started', 'reply_time')",
+            name="ck_profile_facts_metric",
+        ),
+        CheckConstraint(
+            "category IN ('communication_preference', 'interaction_pattern', 'background', 'relationship_context')",
+            name="ck_profile_facts_category",
+        ),
+        CheckConstraint("setting IN ('online', 'in_person', 'general')", name="ck_profile_facts_setting"),
+        CheckConstraint("status IN ('active', 'superseded', 'retired')", name="ck_profile_facts_status"),
+        CheckConstraint(
+            "(status = 'superseded') = (superseded_by_id IS NOT NULL)", name="ck_profile_facts_superseded_has_successor"
+        ),
+        CheckConstraint("status <> 'retired' OR source = 'chat_observed'", name="ck_profile_facts_retired_is_measured"),
+        CheckConstraint("length(statement) BETWEEN 1 AND 500", name="ck_profile_facts_statement_length"),
+        CheckConstraint("basis_message_count IS NULL OR basis_message_count >= 0", name="ck_profile_facts_basis"),
+        # One current measured value per participant and metric; history and people's notes are not limited.
+        Index(
+            "uq_profile_facts_current_measure", "participant_id", "metric", unique=True,
+            postgresql_where=text("source = 'chat_observed' AND status = 'active'"),
+            sqlite_where=text("source = 'chat_observed' AND status = 'active'"),
+        ),
+        Index("ix_profile_facts_conversation_participant", "conversation_id", "participant_id", "status"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    conversation_id: Mapped[int] = mapped_column(ForeignKey("conversations.id", ondelete="CASCADE"))
+    participant_id: Mapped[int | None]  # None: a fact about the relationship
+    source: Mapped[str] = mapped_column(String(20))  # chat_observed (measured) or user_provided
+    category: Mapped[str] = mapped_column(String(30))
+    setting: Mapped[str] = mapped_column(String(20))  # online, in_person or general
+    statement: Mapped[str] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(String(20))  # active, superseded or retired
+    # Measured facts only: which metric, {"method", "value", "sample"}, and how many messages it covered.
+    metric: Mapped[str | None] = mapped_column(String(40))
+    data: Mapped[dict[str, Any] | None] = mapped_column(JSON(none_as_null=True))  # None is SQL NULL, never JSON null
+    basis_message_count: Mapped[int | None]
+    superseded_by_id: Mapped[int | None]
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

@@ -1,4 +1,5 @@
 import { Navigate, Outlet, useLocation } from 'react-router'
+import { loginRedirectState } from '../auth/session'
 import { useAuth } from '../auth/useAuth'
 
 export function RestoringSession() {
@@ -20,7 +21,7 @@ export function RequireAuth() {
     return <RestoringSession />
   }
   if (state.status === 'signed-out') {
-    return <Navigate to="/login" replace state={{ from: location }} />
+    return <Navigate to="/login" replace state={loginRedirectState(state, location)} />
   }
   return <Outlet />
 }
